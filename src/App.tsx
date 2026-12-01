@@ -17,6 +17,7 @@ import {
   deriveVaultKey,
   downloadEncryptedVaultFile,
   encryptVaultPayload,
+  ensureFileHandleWritePermission,
   hasLegacyBrowserStorage,
   isEncryptedVaultText,
   pickOpenVaultFileHandle,
@@ -278,8 +279,8 @@ export function App() {
         const picked = await pickOpenVaultFileHandle();
         if (picked) {
           handleOpenRawPlanFile(picked.fileName, picked.content, picked.handle);
+          return;
         }
-        return;
       } catch (err: any) {
         if (err?.name === 'AbortError') return;
         showToast('error', err?.message || 'Could not open plan file.');
@@ -337,29 +338,52 @@ export function App() {
     showToast('success', `Opened plan "${resolvedPlanName}" (${file.fileName}).`);
   };
 
-  const handleSaveVault = useCallback(async () => {
+  const handleSaveVault = useCallback(async (): Promise<{
+    mode: 'in-place' | 'download';
+    fileName: string;
+  } | void> => {
     if (!vaultKeyMaterial) {
       setExternalPendingFile(null);
       setVaultModalMode('save-current');
       setShowVaultModal(true);
       return;
     }
+
+    const fileName = vaultFileName || suggestVaultFileName(config, false, activePlanName);
+
+    // Acquire/verify write permission synchronously within the user gesture BEFORE async encryption
+    let targetHandle = vaultFileHandle;
+    if (targetHandle) {
+      const granted = await ensureFileHandleWritePermission(targetHandle, true);
+      if (!granted) {
+        throw new Error(
+          `Write permission was not granted for "${targetHandle.name}". Allow file editing to save changes into the existing file.`
+        );
+      }
+    } else if (canUseDirectFileSystem()) {
+      // Link an existing (or chosen) file handle once so this and all future saves overwrite in place
+      targetHandle = await pickSaveVaultFileHandle(fileName);
+    }
+
     const payload = buildVaultPayload();
     const envelope = await encryptVaultPayload(payload, vaultKeyMaterial);
     const serialized = serializeVaultEnvelope(envelope);
-    const fileName = vaultFileName || suggestVaultFileName(config, false, activePlanName);
 
-    if (vaultFileHandle) {
-      await writeToFileHandle(vaultFileHandle, serialized);
+    if (targetHandle) {
+      await writeToFileHandle(targetHandle, serialized, false);
+      setVaultFileHandle(targetHandle);
+      setVaultFileName(targetHandle.name);
       setLastSavedAt(payload.savedAt);
       setHasUnsavedChanges(false);
-      showToast('success', `Saved encrypted changes to ${vaultFileHandle.name}.`);
+      showToast('success', `Saved encrypted changes to ${targetHandle.name}.`);
+      return { mode: 'in-place', fileName: targetHandle.name };
     } else {
       downloadEncryptedVaultFile(serialized, fileName);
       setVaultFileName(fileName);
       setLastSavedAt(payload.savedAt);
       setHasUnsavedChanges(false);
       showToast('success', `Downloaded updated encrypted vault (${fileName}).`);
+      return { mode: 'download', fileName };
     }
   }, [vaultKeyMaterial, buildVaultPayload, vaultFileName, config, activePlanName, vaultFileHandle, showToast]);
 
@@ -379,14 +403,28 @@ export function App() {
   };
 
   const handleChangePassphrase = async (newPassphrase: string) => {
+    const fileName = vaultFileName || suggestVaultFileName(config, false, activePlanName);
+    let targetHandle = vaultFileHandle;
+    if (targetHandle) {
+      const granted = await ensureFileHandleWritePermission(targetHandle, true);
+      if (!granted) {
+        throw new Error(
+          `Write permission was not granted for "${targetHandle.name}". Allow file editing to update the existing file.`
+        );
+      }
+    } else if (canUseDirectFileSystem()) {
+      targetHandle = await pickSaveVaultFileHandle(fileName);
+    }
+
     const newKeyMaterial = await deriveVaultKey(newPassphrase);
     const payload = buildVaultPayload();
     const envelope = await encryptVaultPayload(payload, newKeyMaterial);
     const serialized = serializeVaultEnvelope(envelope);
-    const fileName = vaultFileName || suggestVaultFileName(config, false, activePlanName);
 
-    if (vaultFileHandle) {
-      await writeToFileHandle(vaultFileHandle, serialized);
+    if (targetHandle) {
+      await writeToFileHandle(targetHandle, serialized, false);
+      setVaultFileHandle(targetHandle);
+      setVaultFileName(targetHandle.name);
     } else {
       downloadEncryptedVaultFile(serialized, fileName);
     }
@@ -396,6 +434,30 @@ export function App() {
     setHasUnsavedChanges(false);
     showToast('success', 'Vault passphrase updated and file re-encrypted.');
   };
+
+  const handleToggleAutoSave = useCallback(
+    async (enabled: boolean) => {
+      if (!enabled) {
+        setAutoSaveToFile(false);
+        return;
+      }
+      if (!vaultFileHandle) {
+        setAutoSaveToFile(false);
+        return;
+      }
+      const granted = await ensureFileHandleWritePermission(vaultFileHandle, true);
+      if (!granted) {
+        setAutoSaveToFile(false);
+        showToast(
+          'error',
+          `Write permission is required to auto-save directly to ${vaultFileHandle.name}.`
+        );
+        return;
+      }
+      setAutoSaveToFile(true);
+    },
+    [vaultFileHandle, showToast]
+  );
 
   const handleLockVault = () => {
     setActivePlanName(null);
@@ -421,7 +483,7 @@ export function App() {
         const payload = buildVaultPayload();
         const envelope = await encryptVaultPayload(payload, vaultKeyMaterial);
         const serialized = serializeVaultEnvelope(envelope);
-        await writeToFileHandle(vaultFileHandle, serialized);
+        await writeToFileHandle(vaultFileHandle, serialized, false);
         setLastSavedAt(payload.savedAt);
         setHasUnsavedChanges(false);
       } catch {
@@ -438,8 +500,10 @@ export function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         if (vaultKeyMaterial) {
-          handleSaveVault().catch(() => {
-            showToast('error', 'Failed to save encrypted vault.');
+          handleSaveVault().catch((err: any) => {
+            if (err?.name !== 'AbortError') {
+              showToast('error', err?.message || 'Failed to save encrypted vault.');
+            }
           });
         } else {
           setExternalPendingFile(null);
@@ -573,8 +637,10 @@ export function App() {
             setShowVaultModal(true);
           }}
           onQuickSaveVault={() => {
-            handleSaveVault().catch(() => {
-              showToast('error', 'Failed to save encrypted vault.');
+            handleSaveVault().catch((err: any) => {
+              if (err?.name !== 'AbortError') {
+                showToast('error', err?.message || 'Failed to save encrypted vault.');
+              }
             });
           }}
           onExport={handleExport}
@@ -988,7 +1054,7 @@ export function App() {
         lastSavedAt={lastSavedAt}
         autoSaveToFile={autoSaveToFile}
         hasLegacyBrowserData={hasLegacyBrowserData}
-        onToggleAutoSave={setAutoSaveToFile}
+        onToggleAutoSave={handleToggleAutoSave}
         onCreatePlanVault={handleCreatePlanVault}
         onUnlockVault={handleUnlockVault}
         onSaveVault={handleSaveVault}

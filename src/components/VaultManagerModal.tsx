@@ -69,7 +69,7 @@ interface VaultManagerModalProps {
     origin: NewPlanOrigin;
   }) => Promise<void>;
   onUnlockVault: (file: PendingVaultFile, passphrase: string) => Promise<void>;
-  onSaveVault: () => Promise<void>;
+  onSaveVault: () => Promise<{ mode: 'in-place' | 'download'; fileName: string } | void>;
   onDownloadBackupCopy: () => Promise<void>;
   onChangePassphrase: (newPassphrase: string) => Promise<void>;
   onLockVault: () => void;
@@ -391,13 +391,22 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
     setIsBusy(true);
     setStatusMessage(null);
     try {
-      await onSaveVault();
-      showStatus(
-        'success',
-        hasLinkedFileHandle
-          ? `Encrypted changes saved directly to ${vaultFileName}.`
-          : `Updated encrypted vault downloaded (${vaultFileName}).`
-      );
+      const result = await onSaveVault();
+      if (result) {
+        showStatus(
+          'success',
+          result.mode === 'in-place'
+            ? `Encrypted changes saved directly to ${result.fileName}.`
+            : `Updated encrypted vault downloaded (${result.fileName}).`
+        );
+      } else {
+        showStatus(
+          'success',
+          hasLinkedFileHandle
+            ? `Encrypted changes saved directly to ${vaultFileName}.`
+            : `Updated encrypted vault downloaded (${vaultFileName}).`
+        );
+      }
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         showStatus('error', err?.message || 'Failed to save encrypted vault.');

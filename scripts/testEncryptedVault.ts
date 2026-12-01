@@ -26,15 +26,18 @@ import {
   decryptVaultText,
   deriveVaultKey,
   encryptVaultPayload,
+  ensureFileHandleWritePermission,
   evaluatePassphraseStrength,
   hasLegacyBrowserStorage,
   isEncryptedVaultText,
   parseVaultEnvelope,
+  pickOpenVaultFileHandle,
   planNameToVaultFileName,
   readAndClearLegacyBrowserStorage,
   serializeVaultEnvelope,
   suggestVaultFileName,
   vaultFileNameToPlanName,
+  writeToFileHandle,
 } from '../src/utils/encryptedVault';
 
 function assert(condition: boolean, message: string) {
@@ -361,6 +364,151 @@ async function main() {
       }
     };
     scanDir(srcDir);
+  });
+
+  await runTest('Opening an existing vault preserves its file handle, avoids duplicate picker extensions, and overwrites in place on save', async () => {
+    const passphrase = 'InPlace-Update-Secret-2030!';
+    const initialKey = await deriveVaultKey(passphrase);
+    const initialConfig = {
+      ...DEFAULT_CONFIG,
+      projectionYears: 30,
+      scenario: { ...DEFAULT_CONFIG.scenario, userName: 'Original Plan' },
+    };
+    const initialEnvelope = await encryptVaultPayload(
+      {
+        schemaVersion: 1,
+        planName: 'Existing Family Plan',
+        savedAt: '2026-11-29T10:00:00.000Z',
+        activeConfig: initialConfig,
+        activeScenarioId: null,
+        savedScenarios: [],
+      },
+      initialKey
+    );
+
+    // Simulated file on disk backed by a single FileSystemFileHandle
+    let diskContent = serializeVaultEnvelope(initialEnvelope);
+    let permissionState: 'prompt' | 'granted' | 'denied' = 'prompt';
+    let permissionRequests = 0;
+    let writeCount = 0;
+
+    const mockHandle = {
+      name: 'existing-family-plan.rpvault',
+      async getFile() {
+        return {
+          name: 'existing-family-plan.rpvault',
+          size: diskContent.length,
+          async text() {
+            return diskContent;
+          },
+        } as File;
+      },
+      async queryPermission() {
+        return permissionState;
+      },
+      async requestPermission() {
+        permissionRequests++;
+        if (permissionState === 'prompt') {
+          permissionState = 'granted';
+        }
+        return permissionState;
+      },
+      async createWritable() {
+        let buffer = '';
+        return {
+          async write(data: string | Blob | BufferSource) {
+            buffer += typeof data === 'string' ? data : '';
+          },
+          async close() {
+            diskContent = buffer;
+            writeCount++;
+          },
+        };
+      },
+    };
+
+    const win = (globalThis as any).window;
+    const prevSelf = win.self;
+    const prevTop = win.top;
+    const prevOpen = win.showOpenFilePicker;
+    const prevSave = win.showSaveFilePicker;
+
+    let capturedPickerOptions: any = null;
+    try {
+      win.self = win;
+      win.top = win;
+      win.showSaveFilePicker = async () => mockHandle;
+      win.showOpenFilePicker = async (options: any) => {
+        capturedPickerOptions = options;
+        // Enforce Chromium's File System Access API rule: no duplicate extensions across accept maps
+        const seenExtensions = new Set<string>();
+        for (const t of options?.types || []) {
+          for (const exts of Object.values(t.accept || {}) as string[][]) {
+            for (const ext of exts) {
+              if (seenExtensions.has(ext)) {
+                throw new TypeError(`Duplicate extension in showOpenFilePicker types: ${ext}`);
+              }
+              seenExtensions.add(ext);
+            }
+          }
+        }
+        return [mockHandle];
+      };
+
+      // 1. Open existing vault file via picker
+      const picked = await pickOpenVaultFileHandle();
+      assert(picked !== null, 'pickOpenVaultFileHandle must return opened handle instead of falling back');
+      assert(capturedPickerOptions?.types?.length === 2, 'Expected separate .rpvault and .json picker type entries');
+      assert(picked!.fileName === 'existing-family-plan.rpvault', 'Opened fileName mismatch');
+      assert(picked!.handle === mockHandle, 'Opened handle must be preserved for in-place saves');
+
+      // 2. Decrypt opened file, update config, and save back into the same handle
+      const unlocked = await decryptVaultText(picked!.content, passphrase);
+      const updatedConfig = {
+        ...unlocked.payload.activeConfig,
+        projectionYears: 42,
+        scenario: { ...unlocked.payload.activeConfig.scenario, userName: 'Updated Plan' },
+      };
+      const updatedEnvelope = await encryptVaultPayload(
+        {
+          ...unlocked.payload,
+          savedAt: '2026-11-30T12:00:00.000Z',
+          activeConfig: updatedConfig,
+        },
+        unlocked.keyMaterial
+      );
+      const updatedSerialized = serializeVaultEnvelope(updatedEnvelope);
+
+      const granted = await ensureFileHandleWritePermission(picked!.handle, true);
+      assert(granted === true, 'Write permission should be requested and granted');
+      assert(permissionRequests === 1, 'Expected exactly one readwrite permission request');
+
+      await writeToFileHandle(picked!.handle, updatedSerialized, false);
+      assert(writeCount === 1, 'Expected existing file handle to be overwritten in place');
+      assert(updatedEnvelope.iv !== initialEnvelope.iv, 'Overwritten file must use a fresh random IV');
+
+      // 3. Re-read from the same file on disk and verify latest edits were saved
+      const reopened = await decryptVaultText(diskContent, passphrase);
+      assert(reopened.payload.activeConfig.projectionYears === 42, 'Updated projectionYears not saved in existing file');
+      assert(reopened.payload.activeConfig.scenario.userName === 'Updated Plan', 'Updated userName not saved in existing file');
+
+      // 4. Denied write permission must throw and leave disk content untouched
+      const snapshotBeforeDenied = diskContent;
+      permissionState = 'denied';
+      let deniedThrew = false;
+      try {
+        await writeToFileHandle(picked!.handle, '{"should":"not-write"}', true);
+      } catch {
+        deniedThrew = true;
+      }
+      assert(deniedThrew, 'Denied write permission must reject instead of silently overwriting');
+      assert(diskContent === snapshotBeforeDenied, 'Disk content must remain intact when permission is denied');
+    } finally {
+      win.self = prevSelf;
+      win.top = prevTop;
+      win.showOpenFilePicker = prevOpen;
+      win.showSaveFilePicker = prevSave;
+    }
   });
 
   console.log('\n===============================================================');

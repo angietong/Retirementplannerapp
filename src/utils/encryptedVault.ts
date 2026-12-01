@@ -48,10 +48,14 @@ export interface FileSystemWritableFileStreamLike {
   close(): Promise<void>;
 }
 
+export type FileSystemPermissionStateLike = 'granted' | 'denied' | 'prompt';
+
 export interface FileSystemFileHandleLike {
   readonly name: string;
   getFile(): Promise<File>;
   createWritable(): Promise<FileSystemWritableFileStreamLike>;
+  queryPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<FileSystemPermissionStateLike>;
+  requestPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<FileSystemPermissionStateLike>;
 }
 
 interface WindowWithFileSystemAccess extends Window {
@@ -406,10 +410,15 @@ export async function pickOpenVaultFileHandle(): Promise<{
       multiple: false,
       types: [
         {
-          description: 'RetirePlan Encrypted Vault',
+          description: 'RetirePlan Encrypted Vault (.rpvault)',
           accept: {
             'application/octet-stream': [VAULT_FILE_EXTENSION],
-            'application/json': ['.json', VAULT_FILE_EXTENSION],
+          },
+        },
+        {
+          description: 'Legacy Plan Backup (.json)',
+          accept: {
+            'application/json': ['.json'],
           },
         },
       ],
@@ -433,10 +442,43 @@ export async function pickOpenVaultFileHandle(): Promise<{
   }
 }
 
+export async function ensureFileHandleWritePermission(
+  handle: FileSystemFileHandleLike,
+  promptUser = true
+): Promise<boolean> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const current = await handle.queryPermission({ mode: 'readwrite' });
+      if (current === 'granted') return true;
+      if (!promptUser) return false;
+      if (typeof handle.requestPermission === 'function') {
+        const requested = await handle.requestPermission({ mode: 'readwrite' });
+        return requested === 'granted';
+      }
+      return false;
+    }
+    if (promptUser && typeof handle.requestPermission === 'function') {
+      const requested = await handle.requestPermission({ mode: 'readwrite' });
+      return requested === 'granted';
+    }
+    return true;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err;
+    return false;
+  }
+}
+
 export async function writeToFileHandle(
   handle: FileSystemFileHandleLike,
-  content: string
+  content: string,
+  promptUser = true
 ): Promise<void> {
+  const hasPermission = await ensureFileHandleWritePermission(handle, promptUser);
+  if (!hasPermission) {
+    throw new Error(
+      `Write permission was not granted for "${handle.name}". Allow editing to save changes to the existing file.`
+    );
+  }
   const writable = await handle.createWritable();
   await writable.write(content);
   await writable.close();
