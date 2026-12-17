@@ -19,6 +19,8 @@ import {
   FilePlus2,
   FolderOpen,
   AlertTriangle,
+  ExternalLink,
+  Pencil,
 } from 'lucide-react';
 import { PlannerConfig, SavedScenario } from '../types';
 import { Modal } from './Modal';
@@ -28,6 +30,7 @@ import {
   VAULT_FILE_EXTENSION,
   canUseDirectFileSystem,
   evaluatePassphraseStrength,
+  isEmbeddedInIframe,
   isEncryptedVaultText,
   pickOpenVaultFileHandle,
   planNameToVaultFileName,
@@ -69,6 +72,7 @@ interface VaultManagerModalProps {
     origin: NewPlanOrigin;
   }) => Promise<void>;
   onUnlockVault: (file: PendingVaultFile, passphrase: string) => Promise<void>;
+  onRenamePlan?: (newPlanName: string) => void;
   onSaveVault: () => Promise<{ mode: 'in-place' | 'download'; fileName: string } | void>;
   onDownloadBackupCopy: () => Promise<void>;
   onChangePassphrase: (newPassphrase: string) => Promise<void>;
@@ -102,6 +106,7 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
   onToggleAutoSave,
   onCreatePlanVault,
   onUnlockVault,
+  onRenamePlan,
   onSaveVault,
   onDownloadBackupCopy,
   onChangePassphrase,
@@ -136,13 +141,20 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
   // Feedback / busy state
   const [isBusy, setIsBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isRenamingPlan, setIsRenamingPlan] = useState(false);
+  const [renamePlanInput, setRenamePlanInput] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const directFsSupported = canUseDirectFileSystem();
+  const inIframe = isEmbeddedInIframe();
+  const standaloneHref =
+    typeof window !== 'undefined' && window.location?.href ? window.location.href : '#';
 
   useEffect(() => {
     if (!open) return;
     setStatusMessage(null);
+    setIsRenamingPlan(false);
+    setRenamePlanInput('');
     setPassphrase('');
     setConfirmPassphrase('');
     setUnlockPassphrase('');
@@ -580,19 +592,73 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                   >
                     {isVaultUnlocked ? <Unlock className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
                   </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm font-bold text-slate-900 truncate">
-                        {isVaultUnlocked
-                          ? activePlanName || vaultFileName || 'Active Encrypted Plan'
-                          : 'Unsaved In-Memory Session'}
-                      </span>
-                      {hasUnsavedChanges && (
-                        <span className="text-[11px] font-semibold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md">
-                          Unsaved changes
+                  <div className="min-w-0 flex-1">
+                    {isVaultUnlocked && isRenamingPlan ? (
+                      <form
+                        onSubmit={e => {
+                          e.preventDefault();
+                          const trimmed = renamePlanInput.trim();
+                          if (!trimmed) return;
+                          onRenamePlan?.(trimmed);
+                          setIsRenamingPlan(false);
+                          showStatus(
+                            'success',
+                            `Plan renamed to "${trimmed}". Save your plan to write the updated name.`
+                          );
+                        }}
+                        className="flex items-center gap-1.5 flex-wrap"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={renamePlanInput}
+                          onChange={e => setRenamePlanInput(e.target.value)}
+                          placeholder="Enter plan name"
+                          className="flex-1 min-w-[160px] h-8 border border-emerald-300 rounded-md px-2.5 text-xs text-slate-900 bg-white focus:border-emerald-600 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!renamePlanInput.trim()}
+                          className="px-2.5 h-8 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-semibold"
+                        >
+                          Apply
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsRenamingPlan(false)}
+                          className="px-2 h-8 rounded-md text-xs font-medium text-slate-500 hover:bg-slate-200/70"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-slate-900 truncate">
+                          {isVaultUnlocked
+                            ? activePlanName || vaultFileName || 'Active Encrypted Plan'
+                            : 'Unsaved In-Memory Session'}
                         </span>
-                      )}
-                    </div>
+                        {isVaultUnlocked && onRenamePlan && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamePlanInput(activePlanName || '');
+                              setIsRenamingPlan(true);
+                            }}
+                            title="Rename plan"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-500 hover:text-emerald-700 hover:bg-emerald-100/60 transition-colors"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Rename</span>
+                          </button>
+                        )}
+                        {hasUnsavedChanges && (
+                          <span className="text-[11px] font-semibold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md">
+                            Unsaved changes
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {isVaultUnlocked && vaultFileName && (
                       <div className="text-[11px] font-mono text-emerald-800 mt-0.5 truncate">
                         File: {vaultFileName}
@@ -602,7 +668,7 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                       {isVaultUnlocked ? (
                         <>
                           {hasLinkedFileHandle
-                            ? 'Linked directly to local encrypted file.'
+                            ? 'Linked directly to local encrypted file (saves overwrite in place).'
                             : 'Encrypted plan vault active.'}{' '}
                           {lastSavedAt
                             ? `Last saved ${new Date(lastSavedAt).toLocaleTimeString([], {
@@ -631,6 +697,23 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                     <span>Auto-encrypt & save edits directly to {vaultFileName}</span>
                   </label>
                   <HardDrive className="w-4 h-4 text-emerald-700 shrink-0" />
+                </div>
+              )}
+
+              {inIframe && !hasLinkedFileHandle && (
+                <div className="mt-3 pt-3 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-600">
+                  <span className="leading-relaxed">
+                    Running inside an embedded preview frame, where browsers block direct file overwriting and fall back to downloads. Open in a standalone tab (Chrome/Edge) to overwrite your existing <code className="font-mono">{VAULT_FILE_EXTENSION}</code> file directly in place.
+                  </span>
+                  <a
+                    href={standaloneHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-semibold whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Open Standalone Tab</span>
+                  </a>
                 </div>
               )}
             </div>

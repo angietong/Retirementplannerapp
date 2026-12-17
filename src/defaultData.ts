@@ -139,6 +139,8 @@ export const DEFAULT_CONFIG: PlannerConfig = {
     investRate: 0.06,
     inflationRate: 0.025,
     medicalInflationRate: 0.045, // 4.5% decoupled healthcare escalation
+    federalTaxMethod: 'progressive',
+    filingStatus: 'mfj',
     fedBracket: 0.22,
     stateRate: 0.05,
     capgainRate: 0.15,

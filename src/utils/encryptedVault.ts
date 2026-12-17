@@ -60,6 +60,7 @@ export interface FileSystemFileHandleLike {
 
 interface WindowWithFileSystemAccess extends Window {
   showOpenFilePicker?: (options?: {
+    id?: string;
     multiple?: boolean;
     types?: Array<{
       description?: string;
@@ -67,6 +68,7 @@ interface WindowWithFileSystemAccess extends Window {
     }>;
   }) => Promise<FileSystemFileHandleLike[]>;
   showSaveFilePicker?: (options?: {
+    id?: string;
     suggestedName?: string;
     types?: Array<{
       description?: string;
@@ -329,6 +331,41 @@ export async function decryptVaultText(
   };
 }
 
+const RANDOM_UUID_FILENAME_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.(rpvault|json|txt))?$/i;
+const RANDOM_HEX_FILENAME_RE = /^[0-9a-f]{24,}(\.(rpvault|json|txt))?$/i;
+const MAX_DATA_URI_BYTES = 512 * 1024; // 512 KB (~682 KB base64)
+const VAULT_PICKER_ID = 'retireplan-vault';
+
+export function isRandomGeneratedFileName(fileName?: string | null): boolean {
+  if (!fileName) return false;
+  const trimmed = fileName.trim();
+  return RANDOM_UUID_FILENAME_RE.test(trimmed) || RANDOM_HEX_FILENAME_RE.test(trimmed);
+}
+
+export function sanitizeVaultFileName(
+  fileName: string,
+  fallbackPlanName?: string | null
+): string {
+  const cleaned = fileName
+    .trim()
+    .replace(/[/\\:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+/, '')
+    .trim();
+
+  if (!cleaned || isRandomGeneratedFileName(cleaned)) {
+    if (fallbackPlanName && fallbackPlanName.trim()) {
+      return planNameToVaultFileName(fallbackPlanName);
+    }
+    return `retirement-plan${VAULT_FILE_EXTENSION}`;
+  }
+
+  return cleaned.toLowerCase().endsWith(VAULT_FILE_EXTENSION)
+    ? cleaned
+    : `${cleaned}${VAULT_FILE_EXTENSION}`;
+}
+
 export function planNameToVaultFileName(planName: string, isBackup = false): string {
   const safeBase =
     planName
@@ -345,6 +382,7 @@ export function planNameToVaultFileName(planName: string, isBackup = false): str
 }
 
 export function vaultFileNameToPlanName(fileName: string): string {
+  if (isRandomGeneratedFileName(fileName)) return 'Retirement Plan';
   const base = fileName.replace(/\.(rpvault|json)$/i, '').replace(/[-_]+/g, ' ').trim();
   if (!base) return 'Retirement Plan';
   return base.replace(/\b\w/g, c => c.toUpperCase());
@@ -359,6 +397,36 @@ export function suggestVaultFileName(
   return planNameToVaultFileName(source, isBackup);
 }
 
+export function resolvePreferredVaultFileName({
+  vaultFileName,
+  planName,
+  config,
+  linkedHandle,
+}: {
+  vaultFileName?: string | null;
+  planName?: string | null;
+  config: PlannerConfig;
+  linkedHandle?: FileSystemFileHandleLike | null;
+}): string {
+  // When saving in-place to an existing linked handle, keep its exact on-disk name
+  if (linkedHandle?.name) {
+    return linkedHandle.name;
+  }
+  if (vaultFileName && !isRandomGeneratedFileName(vaultFileName)) {
+    return sanitizeVaultFileName(vaultFileName, planName);
+  }
+  return suggestVaultFileName(config, false, planName);
+}
+
+export function isEmbeddedInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export function canUseDirectFileSystem(): boolean {
   if (typeof window === 'undefined') return false;
   const win = window as WindowWithFileSystemAccess;
@@ -366,11 +434,7 @@ export function canUseDirectFileSystem(): boolean {
     return false;
   }
   // Cross-origin iframes disallow File System Access API pickers
-  try {
-    return window.self === window.top;
-  } catch {
-    return false;
-  }
+  return !isEmbeddedInIframe();
 }
 
 export async function pickSaveVaultFileHandle(
@@ -378,9 +442,11 @@ export async function pickSaveVaultFileHandle(
 ): Promise<FileSystemFileHandleLike | null> {
   if (!canUseDirectFileSystem()) return null;
   const win = window as WindowWithFileSystemAccess;
+  const safeSuggestedName = sanitizeVaultFileName(suggestedName);
   try {
     const handle = await win.showSaveFilePicker!({
-      suggestedName,
+      id: VAULT_PICKER_ID,
+      suggestedName: safeSuggestedName,
       types: [
         {
           description: 'RetirePlan Encrypted Vault',
@@ -407,6 +473,7 @@ export async function pickOpenVaultFileHandle(): Promise<{
   const win = window as WindowWithFileSystemAccess;
   try {
     const [handle] = await win.showOpenFilePicker!({
+      id: VAULT_PICKER_ID,
       multiple: false,
       types: [
         {
@@ -484,19 +551,42 @@ export async function writeToFileHandle(
   await writable.close();
 }
 
-export function downloadEncryptedVaultFile(content: string, fileName: string): void {
-  const safeFileName = fileName.endsWith(VAULT_FILE_EXTENSION)
-    ? fileName
-    : `${fileName}${VAULT_FILE_EXTENSION}`;
-  const blob = new Blob([content], { type: 'application/octet-stream' });
-  const url = URL.createObjectURL(blob);
+export function downloadEncryptedVaultFile(
+  content: string,
+  fileName: string,
+  fallbackPlanName?: string | null
+): void {
+  const safeFileName = sanitizeVaultFileName(fileName, fallbackPlanName);
+  const bytes = new TextEncoder().encode(content);
   const a = document.createElement('a');
-  a.href = url;
+  a.style.display = 'none';
   a.download = safeFileName;
+  a.setAttribute('download', safeFileName);
+  a.rel = 'noopener';
+
+  let blobUrl: string | null = null;
+  if (bytes.byteLength <= MAX_DATA_URI_BYTES) {
+    // Base64 data URI carries no blob UUID, preventing Chrome/iframe/extension UUID filename fallbacks
+    a.href = `data:application/octet-stream;base64,${bytesToBase64(bytes)}`;
+  } else {
+    const fileOrBlob =
+      typeof File !== 'undefined'
+        ? new File([bytes], safeFileName, { type: 'application/octet-stream' })
+        : new Blob([bytes], { type: 'application/octet-stream' });
+    blobUrl = URL.createObjectURL(fileOrBlob);
+    a.href = blobUrl;
+  }
+
   document.body.appendChild(a);
   a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => {
+    if (a.parentNode) {
+      a.parentNode.removeChild(a);
+    }
+    if (blobUrl) {
+      setTimeout(() => URL.revokeObjectURL(blobUrl!), 60_000);
+    }
+  }, 250);
 }
 
 // Legacy browser localStorage detection & one-time migration helpers

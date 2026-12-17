@@ -56,10 +56,15 @@ export interface MilestoneAges {
   retireAcctAge?: number; // legacy fallback
 }
 
+export type FederalTaxMethod = 'progressive' | 'flat';
+export type FilingStatus = 'single' | 'mfj';
+
 export interface RateAssumptions {
   investRate: number;
   inflationRate: number;
   medicalInflationRate?: number;
+  federalTaxMethod?: FederalTaxMethod;
+  filingStatus?: FilingStatus;
   fedBracket: number;
   stateRate: number;
   capgainRate: number;
@@ -177,6 +182,10 @@ export interface YearSimulationResult {
   stateTax: number;
   capGainTax: number;
   totalTax: number;
+  federalMarginalRate?: number;
+  effectiveTaxRate?: number;
+  standardDeductionUsed?: number;
+  taxableSocialSecurity?: number;
   combEndBal: number;
   depleted: boolean;
   effectiveReturnRate?: number;
