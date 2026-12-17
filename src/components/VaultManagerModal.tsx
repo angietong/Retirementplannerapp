@@ -28,9 +28,8 @@ import { formatCurrency } from '../utils/formatters';
 import {
   FileSystemFileHandleLike,
   VAULT_FILE_EXTENSION,
-  canUseDirectFileSystem,
   evaluatePassphraseStrength,
-  isEmbeddedInIframe,
+  getDirectFileSystemStatus,
   isEncryptedVaultText,
   pickOpenVaultFileHandle,
   planNameToVaultFileName,
@@ -145,8 +144,9 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
   const [renamePlanInput, setRenamePlanInput] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const directFsSupported = canUseDirectFileSystem();
-  const inIframe = isEmbeddedInIframe();
+  const directFsStatus = getDirectFileSystemStatus();
+  const directFsSupported = directFsStatus === 'supported';
+  const inIframe = directFsStatus === 'iframe';
   const standaloneHref =
     typeof window !== 'undefined' && window.location?.href ? window.location.href : '#';
 
@@ -405,18 +405,22 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
     try {
       const result = await onSaveVault();
       if (result) {
-        showStatus(
-          'success',
-          result.mode === 'in-place'
-            ? `Encrypted changes saved directly to ${result.fileName}.`
-            : `Updated encrypted vault downloaded (${result.fileName}).`
-        );
+        if (result.mode === 'in-place') {
+          showStatus('success', `Encrypted changes saved directly into ${result.fileName}.`);
+        } else {
+          showStatus(
+            'error',
+            inIframe
+              ? `Downloaded a new copy (e.g. "${result.fileName.replace(/\.rpvault$/i, ' (1).rpvault')}") — preview mode cannot overwrite your original "${result.fileName}". Open in a standalone Chrome/Edge tab to update existing files directly.`
+              : `Downloaded a new copy (e.g. "${result.fileName.replace(/\.rpvault$/i, ' (1).rpvault')}") — this browser cannot overwrite "${result.fileName}" in place. Open the newest downloaded file next time, or use desktop Chrome/Edge.`
+          );
+        }
       } else {
         showStatus(
           'success',
           hasLinkedFileHandle
-            ? `Encrypted changes saved directly to ${vaultFileName}.`
-            : `Updated encrypted vault downloaded (${vaultFileName}).`
+            ? `Encrypted changes saved directly into ${vaultFileName}.`
+            : `Downloaded a new encrypted copy (${vaultFileName}).`
         );
       }
     } catch (err: any) {
@@ -700,20 +704,26 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                 </div>
               )}
 
-              {inIframe && !hasLinkedFileHandle && (
-                <div className="mt-3 pt-3 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-600">
+              {!hasLinkedFileHandle && inIframe && (
+                <div className="mt-3 pt-3 border-t border-amber-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-amber-900">
                   <span className="leading-relaxed">
-                    Running inside an embedded preview frame, where browsers block direct file overwriting and fall back to downloads. Open in a standalone tab (Chrome/Edge) to overwrite your existing <code className="font-mono">{VAULT_FILE_EXTENSION}</code> file directly in place.
+                    <strong>Embedded preview mode:</strong> Browsers block overwriting existing local files inside preview frames and instead download a new copy (e.g. <code className="font-mono">plan (1){VAULT_FILE_EXTENSION}</code>). Open in a standalone Chrome/Edge tab to save directly back to your file.
                   </span>
                   <a
                     href={standaloneHref}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-semibold whitespace-nowrap shrink-0 transition-colors"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold whitespace-nowrap shrink-0 transition-colors"
                   >
-                    <ExternalLink className="w-3.5 h-3.5 text-emerald-600" />
+                    <ExternalLink className="w-3.5 h-3.5" />
                     <span>Open Standalone Tab</span>
                   </a>
+                </div>
+              )}
+
+              {!hasLinkedFileHandle && directFsStatus === 'unsupported-browser' && (
+                <div className="mt-3 pt-3 border-t border-slate-200/80 text-[11px] text-slate-600 leading-relaxed">
+                  This browser does not support direct file overwriting. Saving downloads a new copy (e.g. <code className="font-mono">plan (1){VAULT_FILE_EXTENSION}</code>) to your Downloads folder instead of updating the original file. Use desktop Chrome or Edge to save directly into existing <code className="font-mono">{VAULT_FILE_EXTENSION}</code> files.
                 </div>
               )}
             </div>
@@ -767,7 +777,9 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                         className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
                       >
                         <Save className="w-4 h-4" />
-                        {hasLinkedFileHandle ? 'Save Plan to File' : 'Save Updated Vault'}
+                        {hasLinkedFileHandle || directFsSupported
+                          ? 'Save Plan to File'
+                          : 'Download Updated Copy'}
                       </button>
 
                       <button
@@ -986,6 +998,29 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                     Store your passphrase in a password manager. Because encryption runs 100% on your device, lost passphrases cannot be recovered.
                   </span>
                 </div>
+
+                {inIframe && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-amber-900 bg-amber-50 border border-amber-300 rounded-lg p-2.5">
+                    <span className="leading-relaxed">
+                      <strong>Want saves to update this exact file?</strong> Open in a standalone Chrome/Edge tab first — preview frames only allow downloading new copies.
+                    </span>
+                    <a
+                      href={standaloneHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Standalone Tab</span>
+                    </a>
+                  </div>
+                )}
+
+                {directFsStatus === 'unsupported-browser' && (
+                  <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-2.5 leading-relaxed">
+                    This browser saves via Downloads and cannot overwrite existing files in place. Use desktop Chrome or Edge to save directly back to the same <code className="font-mono">{VAULT_FILE_EXTENSION}</code> file.
+                  </div>
+                )}
 
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
@@ -1281,7 +1316,11 @@ export const VaultManagerModal: React.FC<VaultManagerModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  {isVaultUnlocked ? 'Save Plan' : 'Encrypt & Save Plan'}
+                  {isVaultUnlocked
+                    ? hasLinkedFileHandle || directFsSupported
+                      ? 'Save Plan'
+                      : 'Download Copy'
+                    : 'Encrypt & Save Plan'}
                 </button>
               </div>
             )}

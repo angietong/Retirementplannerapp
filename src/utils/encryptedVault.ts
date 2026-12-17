@@ -46,6 +46,7 @@ export interface VaultKeyMaterial {
 export interface FileSystemWritableFileStreamLike {
   write(data: string | Blob | BufferSource): Promise<void>;
   close(): Promise<void>;
+  abort?(reason?: unknown): Promise<void>;
 }
 
 export type FileSystemPermissionStateLike = 'granted' | 'denied' | 'prompt';
@@ -53,7 +54,7 @@ export type FileSystemPermissionStateLike = 'granted' | 'denied' | 'prompt';
 export interface FileSystemFileHandleLike {
   readonly name: string;
   getFile(): Promise<File>;
-  createWritable(): Promise<FileSystemWritableFileStreamLike>;
+  createWritable(options?: { keepExistingData?: boolean }): Promise<FileSystemWritableFileStreamLike>;
   queryPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<FileSystemPermissionStateLike>;
   requestPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<FileSystemPermissionStateLike>;
 }
@@ -418,6 +419,8 @@ export function resolvePreferredVaultFileName({
   return suggestVaultFileName(config, false, planName);
 }
 
+export type DirectFileSystemStatus = 'supported' | 'iframe' | 'unsupported-browser';
+
 export function isEmbeddedInIframe(): boolean {
   if (typeof window === 'undefined') return false;
   try {
@@ -427,14 +430,30 @@ export function isEmbeddedInIframe(): boolean {
   }
 }
 
-export function canUseDirectFileSystem(): boolean {
+export function isCrossOriginIframe(): boolean {
   if (typeof window === 'undefined') return false;
+  if (!isEmbeddedInIframe()) return false;
+  try {
+    return window.top!.location.origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
+export function getDirectFileSystemStatus(): DirectFileSystemStatus {
+  if (typeof window === 'undefined') return 'unsupported-browser';
   const win = window as WindowWithFileSystemAccess;
   if (typeof win.showSaveFilePicker !== 'function' || typeof win.showOpenFilePicker !== 'function') {
-    return false;
+    return isCrossOriginIframe() ? 'iframe' : 'unsupported-browser';
   }
-  // Cross-origin iframes disallow File System Access API pickers
-  return !isEmbeddedInIframe();
+  if (isCrossOriginIframe()) {
+    return 'iframe';
+  }
+  return 'supported';
+}
+
+export function canUseDirectFileSystem(): boolean {
+  return getDirectFileSystemStatus() === 'supported';
 }
 
 export async function pickSaveVaultFileHandle(
@@ -459,6 +478,18 @@ export async function pickSaveVaultFileHandle(
     if (err?.name === 'AbortError') {
       throw err;
     }
+    // Retry once without custom picker id/types if browser rejects them with TypeError
+    if (err?.name === 'TypeError') {
+      try {
+        return await win.showSaveFilePicker!({
+          suggestedName: safeSuggestedName,
+        });
+      } catch (retryErr: any) {
+        if (retryErr?.name === 'AbortError') {
+          throw retryErr;
+        }
+      }
+    }
     // Fallback cleanly if browser/context blocks File System Access API
     return null;
   }
@@ -472,24 +503,37 @@ export async function pickOpenVaultFileHandle(): Promise<{
   if (!canUseDirectFileSystem()) return null;
   const win = window as WindowWithFileSystemAccess;
   try {
-    const [handle] = await win.showOpenFilePicker!({
-      id: VAULT_PICKER_ID,
-      multiple: false,
-      types: [
-        {
-          description: 'RetirePlan Encrypted Vault (.rpvault)',
-          accept: {
-            'application/octet-stream': [VAULT_FILE_EXTENSION],
+    let handles: FileSystemFileHandleLike[];
+    try {
+      handles = await win.showOpenFilePicker!({
+        id: VAULT_PICKER_ID,
+        multiple: false,
+        types: [
+          {
+            description: 'RetirePlan Encrypted Vault (.rpvault)',
+            accept: {
+              'application/octet-stream': [VAULT_FILE_EXTENSION],
+            },
           },
-        },
-        {
-          description: 'Legacy Plan Backup (.json)',
-          accept: {
-            'application/json': ['.json'],
+          {
+            description: 'Legacy Plan Backup (.json)',
+            accept: {
+              'application/json': ['.json'],
+            },
           },
-        },
-      ],
-    });
+        ],
+      });
+    } catch (pickerErr: any) {
+      if (pickerErr?.name === 'AbortError') {
+        throw pickerErr;
+      }
+      if (pickerErr?.name === 'TypeError') {
+        handles = await win.showOpenFilePicker!({ multiple: false });
+      } else {
+        throw pickerErr;
+      }
+    }
+    const [handle] = handles;
     if (!handle) return null;
     const file = await handle.getFile();
     if (file.size > MAX_VAULT_FILE_BYTES) {
@@ -546,9 +590,18 @@ export async function writeToFileHandle(
       `Write permission was not granted for "${handle.name}". Allow editing to save changes to the existing file.`
     );
   }
-  const writable = await handle.createWritable();
-  await writable.write(content);
-  await writable.close();
+  const writable = await handle.createWritable({ keepExistingData: false });
+  try {
+    await writable.write(content);
+    await writable.close();
+  } catch (err) {
+    try {
+      await writable.abort?.(err);
+    } catch {
+      // Ignore secondary abort errors
+    }
+    throw err;
+  }
 }
 
 export function downloadEncryptedVaultFile(

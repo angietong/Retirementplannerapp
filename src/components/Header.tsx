@@ -1,6 +1,7 @@
 import React from 'react';
-import { Download, Menu, ShieldCheck, Lock, Save, FilePlus2, FolderOpen } from 'lucide-react';
+import { Download, Menu, ShieldCheck, Lock, Save, FilePlus2, FolderOpen, Check } from 'lucide-react';
 import { PlannerConfig } from '../types';
+import { DirectFileSystemStatus } from '../utils/encryptedVault';
 import { NavSection } from './Sidebar';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -11,6 +12,8 @@ interface HeaderProps {
   activeScenarioName: string | null;
   isVaultUnlocked: boolean;
   vaultFileName: string | null;
+  hasLinkedFileHandle: boolean;
+  directFsStatus: DirectFileSystemStatus;
   hasUnsavedChanges: boolean;
   onOpenMobileMenu: () => void;
   onNewPlan: () => void;
@@ -40,6 +43,8 @@ export const Header: React.FC<HeaderProps> = ({
   activeScenarioName,
   isVaultUnlocked,
   vaultFileName,
+  hasLinkedFileHandle,
+  directFsStatus,
   hasUnsavedChanges,
   onOpenMobileMenu,
   onNewPlan,
@@ -120,20 +125,42 @@ export const Header: React.FC<HeaderProps> = ({
           <span>Open Plan</span>
         </button>
 
-        {hasUnsavedChanges && (
+        {hasUnsavedChanges ? (
           <button
             type="button"
             onClick={onQuickSaveVault}
             title={
-              isVaultUnlocked
-                ? `Save encrypted changes to ${vaultFileName || 'vault'} (Ctrl/Cmd+S)`
-                : 'Save encrypted vault file (Ctrl/Cmd+S)'
+              !isVaultUnlocked
+                ? 'Save encrypted vault file (Ctrl/Cmd+S)'
+                : hasLinkedFileHandle
+                ? `Overwrite ${vaultFileName || 'plan file'} directly in place (Ctrl/Cmd+S)`
+                : directFsStatus === 'supported'
+                ? `Choose ${vaultFileName || 'plan file'} once to link and save directly in place (Ctrl/Cmd+S)`
+                : `Downloads a new copy of ${vaultFileName || 'vault'} — existing file cannot be overwritten in this context`
             }
             className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-lg border border-amber-200 transition-colors whitespace-nowrap shrink-0"
           >
             <Save className="w-3.5 h-3.5 text-amber-600" />
-            <span>{isVaultUnlocked ? 'Save Plan' : 'Save Encrypted'}</span>
+            <span>
+              {!isVaultUnlocked
+                ? 'Save Encrypted'
+                : hasLinkedFileHandle || directFsStatus === 'supported'
+                ? 'Save Plan'
+                : 'Download Copy'}
+            </span>
           </button>
+        ) : (
+          isVaultUnlocked && hasLinkedFileHandle && (
+            <button
+              type="button"
+              onClick={onQuickSaveVault}
+              title={`All changes saved directly to ${vaultFileName || 'file'}. Click to save again (Ctrl/Cmd+S).`}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-2 min-h-[40px] text-xs font-medium text-emerald-700 bg-emerald-50/50 hover:bg-emerald-50 rounded-lg border border-emerald-200/80 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Check className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Saved</span>
+            </button>
+          )
         )}
 
         <button

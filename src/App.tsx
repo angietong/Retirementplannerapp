@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { AlertTriangle, ArrowRight, ShieldCheck, Lock } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ShieldCheck, Lock, ExternalLink } from 'lucide-react';
 import { DEFAULT_CONFIG, STRESS_PRESETS } from './defaultData';
 import { PlannerConfig, DollarDisplayMode, StressPreset, SavedScenario } from './types';
 import { runSimulation, getPhaseDefinitions } from './engine';
@@ -18,6 +18,7 @@ import {
   downloadEncryptedVaultFile,
   encryptVaultPayload,
   ensureFileHandleWritePermission,
+  getDirectFileSystemStatus,
   hasLegacyBrowserStorage,
   isEncryptedVaultText,
   isRandomGeneratedFileName,
@@ -67,9 +68,43 @@ export function App() {
   const [hasLegacyBrowserData, setHasLegacyBrowserData] = useState<boolean>(() =>
     hasLegacyBrowserStorage()
   );
-  const [vaultToast, setVaultToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [vaultToast, setVaultToast] = useState<{
+    type: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
   const [externalPendingFile, setExternalPendingFile] = useState<PendingVaultFile | null>(null);
   const quickOpenFileInputRef = useRef<HTMLInputElement>(null);
+  const directFsStatus = getDirectFileSystemStatus();
+  const standaloneHref =
+    typeof window !== 'undefined' && window.location?.href ? window.location.href : '#';
+
+  // Serialized file write queue & revision tracking so auto-save and manual Save Plan never race
+  const editRevisionRef = useRef(0);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const cancelPendingAutoSave = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const enqueueFileWrite = useCallback(
+    (handle: FileSystemFileHandleLike, serialized: string, promptUser: boolean): Promise<void> => {
+      const next = writeQueueRef.current
+        .catch(() => undefined)
+        .then(() => writeToFileHandle(handle, serialized, promptUser));
+      writeQueueRef.current = next;
+      return next;
+    },
+    []
+  );
+
+  const markDirty = useCallback(() => {
+    editRevisionRef.current += 1;
+    setHasUnsavedChanges(true);
+  }, []);
 
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -87,11 +122,15 @@ export function App() {
   const [lastAppliedStrategyName, setLastAppliedStrategyName] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
-  const showToast = useCallback((type: 'success' | 'error', text: string) => {
-    setVaultToast({ type, text });
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setVaultToast(null), 3600);
-  }, []);
+  const showToast = useCallback(
+    (type: 'success' | 'warning' | 'error', text: string, durationMs?: number) => {
+      setVaultToast({ type, text });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      const ms = durationMs ?? (type === 'warning' ? 7500 : 3800);
+      toastTimerRef.current = window.setTimeout(() => setVaultToast(null), ms);
+    },
+    []
+  );
 
   const simulationResults = useMemo(() => {
     return runSimulation(config, activePreset);
@@ -125,7 +164,7 @@ export function App() {
 
   const handleConfigChange = (updated: PlannerConfig) => {
     setConfig(updated);
-    setHasUnsavedChanges(true);
+    markDirty();
   };
 
   const handleSaveScenario = (name: string) => {
@@ -137,19 +176,19 @@ export function App() {
     };
     setSavedScenarios(prev => [entry, ...prev]);
     setActiveScenarioId(entry.id);
-    setHasUnsavedChanges(true);
+    markDirty();
   };
 
   const handleLoadScenario = (scen: SavedScenario) => {
     setConfig(normalizeConfig(scen.config));
     setActiveScenarioId(scen.id);
-    setHasUnsavedChanges(true);
+    markDirty();
   };
 
   const handleDeleteScenario = (id: string) => {
     setSavedScenarios(prev => prev.filter(s => s.id !== id));
     if (activeScenarioId === id) setActiveScenarioId(null);
-    setHasUnsavedChanges(true);
+    markDirty();
   };
 
   const handleImportLegacyJson = (imported: PlannerConfig, label?: string) => {
@@ -165,7 +204,7 @@ export function App() {
       setSavedScenarios(prev => [entry, ...prev]);
       setActiveScenarioId(entry.id);
     }
-    setHasUnsavedChanges(true);
+    markDirty();
   };
 
   const handleMigrateLegacyBrowserData = () => {
@@ -173,7 +212,7 @@ export function App() {
     if (legacyConfig) setConfig(legacyConfig);
     if (legacyScenarios.length > 0) setSavedScenarios(legacyScenarios);
     setHasLegacyBrowserData(false);
-    setHasUnsavedChanges(true);
+    markDirty();
   };
 
   const handleDiscardLegacyBrowserData = () => {
@@ -202,6 +241,8 @@ export function App() {
     const nextDollarMode: DollarDisplayMode = origin === 'fresh' ? 'nominal' : dollarMode;
     const nextPreset: StressPreset = origin === 'fresh' ? 'baseline' : activePreset;
 
+    cancelPendingAutoSave();
+
     // Pick save file handle BEFORE async PBKDF2 key derivation so browser user activation stays intact
     const handle = await pickSaveVaultFileHandle(normalizedFileName);
 
@@ -218,7 +259,7 @@ export function App() {
     const serialized = serializeVaultEnvelope(envelope);
 
     if (handle) {
-      await writeToFileHandle(handle, serialized, false);
+      await enqueueFileWrite(handle, serialized, true);
       setVaultFileHandle(handle);
       setVaultFileName(handle.name);
       setAutoSaveToFile(true);
@@ -229,6 +270,7 @@ export function App() {
       setAutoSaveToFile(false);
     }
 
+    editRevisionRef.current += 1;
     setConfig(nextConfig);
     setSavedScenarios(nextScenarios);
     setActiveScenarioId(nextScenarioId);
@@ -240,7 +282,22 @@ export function App() {
     setHasUnsavedChanges(false);
     setPreviousConfigBeforeWhatIf(null);
     setLastAppliedStrategyName(null);
-    showToast('success', `Created plan "${cleanPlanName}" (${handle?.name || normalizedFileName}).`);
+    if (handle) {
+      showToast(
+        'success',
+        `Created & linked "${cleanPlanName}" (${handle.name}). Future saves will update this file directly.`
+      );
+    } else if (directFsStatus === 'iframe') {
+      showToast(
+        'warning',
+        `Downloaded "${normalizedFileName}". Preview mode blocks overwriting existing files — open in a standalone Chrome/Edge tab for direct save-in-place.`
+      );
+    } else {
+      showToast(
+        'warning',
+        `Downloaded "${normalizedFileName}". This browser cannot overwrite existing files in place; future saves will download a new copy.`
+      );
+    }
   };
 
   const handleOpenRawPlanFile = (
@@ -341,6 +398,8 @@ export function App() {
       ? planNameToVaultFileName(resolvedPlanName)
       : sanitizeVaultFileName(file.fileName, resolvedPlanName);
 
+    cancelPendingAutoSave();
+    editRevisionRef.current += 1;
     setConfig(payload.activeConfig);
     setSavedScenarios(payload.savedScenarios);
     setActiveScenarioId(payload.activeScenarioId);
@@ -369,9 +428,9 @@ export function App() {
       if (!vaultFileHandle || isRandomGeneratedFileName(vaultFileName)) {
         setVaultFileName(planNameToVaultFileName(trimmed));
       }
-      setHasUnsavedChanges(true);
+      markDirty();
     },
-    [vaultFileHandle, vaultFileName]
+    [vaultFileHandle, vaultFileName, markDirty]
   );
 
   const handleSaveVault = useCallback(async (): Promise<{
@@ -385,6 +444,9 @@ export function App() {
       return;
     }
 
+    cancelPendingAutoSave();
+    const revisionAtStart = editRevisionRef.current;
+
     const fileName = resolvePreferredVaultFileName({
       vaultFileName,
       planName: activePlanName,
@@ -394,6 +456,7 @@ export function App() {
 
     // Acquire/verify write permission synchronously within the user gesture BEFORE async encryption
     let targetHandle = vaultFileHandle;
+    const wasUnlinked = !targetHandle;
     if (targetHandle) {
       const granted = await ensureFileHandleWritePermission(targetHandle, true);
       if (!granted) {
@@ -411,22 +474,46 @@ export function App() {
     const serialized = serializeVaultEnvelope(envelope);
 
     if (targetHandle) {
-      await writeToFileHandle(targetHandle, serialized, false);
+      await enqueueFileWrite(targetHandle, serialized, false);
       setVaultFileHandle(targetHandle);
       setVaultFileName(targetHandle.name);
+      if (wasUnlinked) {
+        setAutoSaveToFile(true);
+      }
       setLastSavedAt(payload.savedAt);
-      setHasUnsavedChanges(false);
-      showToast('success', `Saved encrypted changes directly to ${targetHandle.name}.`);
+      if (editRevisionRef.current === revisionAtStart) {
+        setHasUnsavedChanges(false);
+      }
+      showToast('success', `Saved encrypted changes directly into ${targetHandle.name}.`);
       return { mode: 'in-place', fileName: targetHandle.name };
     } else {
       downloadEncryptedVaultFile(serialized, fileName, activePlanName);
       setVaultFileName(fileName);
       setLastSavedAt(payload.savedAt);
-      setHasUnsavedChanges(false);
-      showToast('success', `Downloaded updated encrypted vault (${fileName}).`);
+      if (editRevisionRef.current === revisionAtStart) {
+        setHasUnsavedChanges(false);
+      }
+      const copyHint = fileName.replace(/\.rpvault$/i, ' (1).rpvault');
+      showToast(
+        'warning',
+        directFsStatus === 'iframe'
+          ? `Downloaded a new copy (e.g. "${copyHint}") — preview mode cannot overwrite "${fileName}". Open in a standalone Chrome/Edge tab to update existing files directly.`
+          : `Downloaded a new copy (e.g. "${copyHint}") — this browser cannot overwrite "${fileName}" in place. Open the newest downloaded file next time, or use desktop Chrome/Edge.`
+      );
       return { mode: 'download', fileName };
     }
-  }, [vaultKeyMaterial, buildVaultPayload, vaultFileName, config, activePlanName, vaultFileHandle, showToast]);
+  }, [
+    vaultKeyMaterial,
+    cancelPendingAutoSave,
+    buildVaultPayload,
+    vaultFileName,
+    config,
+    activePlanName,
+    vaultFileHandle,
+    enqueueFileWrite,
+    directFsStatus,
+    showToast,
+  ]);
 
   const handleDownloadBackupCopy = async () => {
     if (!vaultKeyMaterial) {
@@ -462,13 +549,16 @@ export function App() {
       targetHandle = await pickSaveVaultFileHandle(fileName);
     }
 
+    cancelPendingAutoSave();
+    const revisionAtStart = editRevisionRef.current;
+
     const newKeyMaterial = await deriveVaultKey(newPassphrase);
     const payload = buildVaultPayload();
     const envelope = await encryptVaultPayload(payload, newKeyMaterial);
     const serialized = serializeVaultEnvelope(envelope);
 
     if (targetHandle) {
-      await writeToFileHandle(targetHandle, serialized, false);
+      await enqueueFileWrite(targetHandle, serialized, false);
       setVaultFileHandle(targetHandle);
       setVaultFileName(targetHandle.name);
     } else {
@@ -478,7 +568,9 @@ export function App() {
 
     setVaultKeyMaterial(newKeyMaterial);
     setLastSavedAt(payload.savedAt);
-    setHasUnsavedChanges(false);
+    if (editRevisionRef.current === revisionAtStart) {
+      setHasUnsavedChanges(false);
+    }
     showToast('success', 'Vault passphrase updated and file re-encrypted.');
   };
 
@@ -507,6 +599,8 @@ export function App() {
   );
 
   const handleLockVault = () => {
+    cancelPendingAutoSave();
+    editRevisionRef.current += 1;
     setActivePlanName(null);
     setVaultKeyMaterial(null);
     setVaultFileHandle(null);
@@ -522,24 +616,38 @@ export function App() {
     setLastAppliedStrategyName(null);
   };
 
-  // Optional auto-save to linked local file handle (debounced)
+  // Optional auto-save to linked local file handle (debounced & serialized)
   useEffect(() => {
     if (!autoSaveToFile || !vaultKeyMaterial || !vaultFileHandle || !hasUnsavedChanges) return;
-    const timer = window.setTimeout(async () => {
+    cancelPendingAutoSave();
+    const revisionAtSchedule = editRevisionRef.current;
+    autoSaveTimerRef.current = window.setTimeout(async () => {
+      autoSaveTimerRef.current = null;
       try {
         const payload = buildVaultPayload();
         const envelope = await encryptVaultPayload(payload, vaultKeyMaterial);
         const serialized = serializeVaultEnvelope(envelope);
-        await writeToFileHandle(vaultFileHandle, serialized, false);
+        await enqueueFileWrite(vaultFileHandle, serialized, false);
         setLastSavedAt(payload.savedAt);
-        setHasUnsavedChanges(false);
+        if (editRevisionRef.current === revisionAtSchedule) {
+          setHasUnsavedChanges(false);
+        }
       } catch {
         setAutoSaveToFile(false);
         showToast('error', 'Auto-save to linked file failed. Click Save Plan to save manually.');
       }
     }, 900);
-    return () => window.clearTimeout(timer);
-  }, [autoSaveToFile, vaultKeyMaterial, vaultFileHandle, hasUnsavedChanges, buildVaultPayload, showToast]);
+    return cancelPendingAutoSave;
+  }, [
+    autoSaveToFile,
+    vaultKeyMaterial,
+    vaultFileHandle,
+    hasUnsavedChanges,
+    buildVaultPayload,
+    cancelPendingAutoSave,
+    enqueueFileWrite,
+    showToast,
+  ]);
 
   // Ctrl/Cmd + S shortcut to save encrypted vault
   useEffect(() => {
@@ -674,6 +782,8 @@ export function App() {
           activeScenarioName={activeScenarioObj?.name ?? null}
           isVaultUnlocked={Boolean(vaultKeyMaterial)}
           vaultFileName={vaultFileName}
+          hasLinkedFileHandle={Boolean(vaultFileHandle)}
+          directFsStatus={directFsStatus}
           hasUnsavedChanges={hasUnsavedChanges}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onNewPlan={handleTriggerNewPlan}
@@ -694,6 +804,33 @@ export function App() {
         />
 
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {/* Embedded preview notice when a vault is active without direct file overwrite */}
+          {directFsStatus === 'iframe' && Boolean(vaultKeyMaterial) && !vaultFileHandle && (
+            <div className="mb-5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start sm:items-center gap-2.5 text-xs text-amber-900">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  <strong className="font-semibold">Preview mode blocks overwriting existing files:</strong>{' '}
+                  Saving here downloads a new copy (e.g.{' '}
+                  <code className="font-mono">
+                    {(vaultFileName || `plan${VAULT_FILE_EXTENSION}`).replace(/\.rpvault$/i, ' (1).rpvault')}
+                  </code>
+                  ) instead of updating{' '}
+                  <code className="font-mono">{vaultFileName || `plan${VAULT_FILE_EXTENSION}`}</code>. Open in a standalone Chrome/Edge tab to save directly back to your file.
+                </span>
+              </div>
+              <a
+                href={standaloneHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Standalone Tab</span>
+              </a>
+            </div>
+          )}
+
           {/* One-time migration banner if legacy browser localStorage data exists */}
           {hasLegacyBrowserData && (
             <div className="mb-5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -740,7 +877,10 @@ export function App() {
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => setActivePreset(preset.id)}
+                      onClick={() => {
+                        setActivePreset(preset.id);
+                        if (vaultKeyMaterial) markDirty();
+                      }}
                       title={preset.description}
                       className={`px-3 py-1.5 min-h-[34px] rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                         isSelected
@@ -762,7 +902,10 @@ export function App() {
               <div className="inline-flex items-center bg-slate-100 p-1 rounded-lg">
                 <button
                   type="button"
-                  onClick={() => setDollarMode('nominal')}
+                  onClick={() => {
+                    setDollarMode('nominal');
+                    if (vaultKeyMaterial) markDirty();
+                  }}
                   className={`px-3 py-1.5 min-h-[34px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                     dollarMode === 'nominal'
                       ? 'bg-white text-slate-900 font-semibold shadow-2xs'
@@ -773,7 +916,10 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDollarMode('real')}
+                  onClick={() => {
+                    setDollarMode('real');
+                    if (vaultKeyMaterial) markDirty();
+                  }}
                   className={`px-3 py-1.5 min-h-[34px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                     dollarMode === 'real'
                       ? 'bg-emerald-600 text-white font-semibold'
@@ -1155,13 +1301,23 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold flex items-center gap-2 ${
+          className={`fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold flex items-start gap-2.5 leading-relaxed ${
             vaultToast.type === 'success'
               ? 'bg-slate-900 text-white border-slate-800'
+              : vaultToast.type === 'warning'
+              ? 'bg-amber-950 text-amber-50 border-amber-700'
               : 'bg-rose-600 text-white border-rose-700'
           }`}
         >
-          <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400" />
+          {vaultToast.type === 'success' ? (
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+          ) : (
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                vaultToast.type === 'warning' ? 'text-amber-400' : 'text-white'
+              }`}
+            />
+          )}
           <span>{vaultToast.text}</span>
         </div>
       )}
