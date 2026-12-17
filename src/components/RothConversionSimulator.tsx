@@ -13,7 +13,7 @@ import {
 } from 'recharts';
 import { Info } from 'lucide-react';
 import { PlannerConfig, RothConversionConfig, StressPreset, DollarDisplayMode } from '../types';
-import { compareRothConversion, isTaxDeferredSource } from '../engine';
+import { compareRothConversion, isTaxDeferredSource, resolveFilingStatus } from '../engine';
 import { formatCurrency, formatCurrencyCompact } from '../utils/formatters';
 import { NumericInput } from './NumericInput';
 
@@ -112,7 +112,6 @@ export const RothConversionSimulator: React.FC<RothConversionSimulatorProps> = (
 
     let rmdLifetimeSavings = 0;
     let peakRmdReduction = 0;
-    const taxRate = config.rates.fedBracket + config.rates.stateRate;
     rothYears.forEach((y, idx) => {
       const baseY = baseYears[idx];
       const baseRmd = baseY?.rmdTotal ?? 0;
@@ -120,7 +119,8 @@ export const RothConversionSimulator: React.FC<RothConversionSimulatorProps> = (
       if (baseRmd > 0 || rothRmd > 0) {
         const def = getYearDeflator(y.yr, y.cumGeneralInflation);
         const rmdDiffReal = Math.max(0, baseRmd - rothRmd) / def;
-        rmdLifetimeSavings += rmdDiffReal * taxRate;
+        const yearTaxRate = (baseY?.federalMarginalRate ?? config.rates.fedBracket) + config.rates.stateRate;
+        rmdLifetimeSavings += rmdDiffReal * yearTaxRate;
         if (rmdDiffReal > peakRmdReduction) {
           peakRmdReduction = rmdDiffReal;
         }
@@ -171,21 +171,21 @@ export const RothConversionSimulator: React.FC<RothConversionSimulatorProps> = (
   }, [comparisonChartData, config.milestones.rmdAge]);
 
   const applyBracketPreset = (bracket: '12%' | '22%' | '24%') => {
-    const isMarried = Boolean(config.scenario.hasSpouse);
+    const isMarried = resolveFilingStatus(config.rates, Boolean(config.scenario.hasSpouse)) === 'mfj';
     if (bracket === '12%') {
       updateRothConfig({
         targetBracketRate: 0.12,
-        bracketRoomMaxIncome: isMarried ? 94300 : 47150,
+        bracketRoomMaxIncome: isMarried ? 96950 : 48475,
       });
     } else if (bracket === '22%') {
       updateRothConfig({
         targetBracketRate: 0.22,
-        bracketRoomMaxIncome: isMarried ? 201050 : 100525,
+        bracketRoomMaxIncome: isMarried ? 206700 : 103350,
       });
     } else {
       updateRothConfig({
         targetBracketRate: 0.24,
-        bracketRoomMaxIncome: isMarried ? 383900 : 191950,
+        bracketRoomMaxIncome: isMarried ? 394600 : 197300,
       });
     }
   };

@@ -51,12 +51,20 @@ export const InputsSection: React.FC<InputsSectionProps> = ({
   };
 
   const updateScenario = (key: keyof ScenarioParams, value: any) => {
+    const nextRates =
+      key === 'hasSpouse'
+        ? {
+            ...config.rates,
+            filingStatus: value ? ('mfj' as const) : ('single' as const),
+          }
+        : config.rates;
     onChange({
       ...config,
       scenario: {
         ...config.scenario,
         [key]: value,
       },
+      rates: nextRates,
     });
   };
 
@@ -70,7 +78,7 @@ export const InputsSection: React.FC<InputsSectionProps> = ({
     });
   };
 
-  const updateRates = (key: keyof RateAssumptions, value: number) => {
+  const updateRates = <K extends keyof RateAssumptions>(key: K, value: RateAssumptions[K]) => {
     onChange({
       ...config,
       rates: {

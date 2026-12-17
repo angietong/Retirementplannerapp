@@ -244,7 +244,7 @@ runTest('ACA Cap > $100,000 in Phase 0: Triggers pre-tax income override when li
     },
     expenses: {
       ...DEFAULT_CONFIG.expenses,
-      expDaily: 6000, // Annual living expense ~$90,000; needed withdrawal ~$45,000
+      expDaily: 7500, // Annual living + medical expense ~$113,000; needed withdrawal pushes total income > $105k cap
     },
     acaOptimization: {
       enabled: true,

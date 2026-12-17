@@ -1,6 +1,12 @@
 import * as XLSX from 'xlsx';
 import { PlannerConfig, YearSimulationResult, PlanSummary, DollarDisplayMode } from './types';
-import { resolveAcaCreditAccount, getPhaseDefinitions, buildDefaultPhaseExpenses } from './engine';
+import {
+  resolveAcaCreditAccount,
+  getPhaseDefinitions,
+  buildDefaultPhaseExpenses,
+  resolveFederalTaxMethod,
+  resolveFilingStatus,
+} from './engine';
 
 export function exportToExcel(
   config: PlannerConfig,
@@ -74,9 +80,11 @@ export function exportToExcel(
     ['Annual Investment Rate of Return', config.rates.investRate],
     ['Annual General Inflation Rate', config.rates.inflationRate],
     ['Annual Medical Inflation Rate', config.rates.medicalInflationRate ?? 0.045],
-    ['Federal Tax Bracket', config.rates.fedBracket],
+    ['Federal Tax Calculation Method', resolveFederalTaxMethod(config.rates) === 'flat' ? 'Flat Effective Rate' : 'IRS Progressive Brackets'],
+    ['Federal Filing Status', resolveFilingStatus(config.rates, hasSpouse) === 'mfj' ? 'Married Filing Jointly' : 'Single'],
+    ['Flat Federal Tax Bracket (if Flat mode)', config.rates.fedBracket],
     ['State Tax Rate', config.rates.stateRate],
-    ['Capital Gain Tax Rate', config.rates.capgainRate],
+    ['Flat Capital Gain Tax Rate (if Flat mode)', config.rates.capgainRate],
     ['Capital Gain Share of Taxable', config.rates.capgainPct],
     [],
     ["Monthly Expenses (Today's Base Dollars)"],
@@ -188,9 +196,13 @@ export function exportToExcel(
     ...(hasSpouse ? [`${primaryName} Roth Conv.`, `${spouseName} Roth Conv.`] : []),
     'Roth Conv. Tax',
     'Federal Tax',
+    'Marginal Fed Bracket',
     'State Tax',
     'Capital Gain Tax',
     'Total Tax',
+    'Effective Tax Rate',
+    'Standard Deduction',
+    'Taxable Social Security',
     'Combined End Balance',
     'ACA MAGI',
     'ACA Target Limit',
@@ -244,9 +256,13 @@ export function exportToExcel(
         : []),
       Math.round((y.rothConversionTax || 0) / deflator),
       Math.round(y.fedTax / deflator),
+      y.federalMarginalRate !== undefined ? Number((y.federalMarginalRate * 100).toFixed(1)) + '%' : '',
       Math.round(y.stateTax / deflator),
       Math.round(y.capGainTax / deflator),
       Math.round(y.totalTax / deflator),
+      y.effectiveTaxRate !== undefined ? Number((y.effectiveTaxRate * 100).toFixed(2)) + '%' : '',
+      Math.round((y.standardDeductionUsed || 0) / deflator),
+      Math.round((y.taxableSocialSecurity || 0) / deflator),
       Math.round(y.combEndBal / deflator),
       y.acaMagi !== undefined ? Math.round(y.acaMagi / deflator) : '',
       y.acaTargetLimit !== undefined ? Math.round(y.acaTargetLimit / deflator) : '',

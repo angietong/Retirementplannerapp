@@ -25,15 +25,19 @@ import {
   clearLegacyBrowserStorage,
   decryptVaultText,
   deriveVaultKey,
+  downloadEncryptedVaultFile,
   encryptVaultPayload,
   ensureFileHandleWritePermission,
   evaluatePassphraseStrength,
   hasLegacyBrowserStorage,
   isEncryptedVaultText,
+  isRandomGeneratedFileName,
   parseVaultEnvelope,
   pickOpenVaultFileHandle,
   planNameToVaultFileName,
   readAndClearLegacyBrowserStorage,
+  resolvePreferredVaultFileName,
+  sanitizeVaultFileName,
   serializeVaultEnvelope,
   suggestVaultFileName,
   vaultFileNameToPlanName,
@@ -508,6 +512,104 @@ async function main() {
       win.top = prevTop;
       win.showOpenFilePicker = prevOpen;
       win.showSaveFilePicker = prevSave;
+    }
+  });
+
+  await runTest('Random UUID filenames are replaced with the user plan name and downloads avoid blob UUID URLs', () => {
+    assert(
+      isRandomGeneratedFileName('c8f3b21a-7d9e-4f10-8a2b-123456789abc'),
+      'Bare UUID should be detected as random generated filename'
+    );
+    assert(
+      isRandomGeneratedFileName('c8f3b21a-7d9e-4f10-8a2b-123456789abc.rpvault'),
+      'UUID.rpvault should be detected as random generated filename'
+    );
+    assert(
+      !isRandomGeneratedFileName('retire-at-58.rpvault'),
+      'Normal plan filename must not be flagged as random'
+    );
+    assert(
+      sanitizeVaultFileName('c8f3b21a-7d9e-4f10-8a2b-123456789abc', 'Early Retirement 58') ===
+        'early-retirement-58.rpvault',
+      'UUID filename should fall back to user plan name'
+    );
+    assert(
+      resolvePreferredVaultFileName({
+        vaultFileName: 'c8f3b21a-7d9e-4f10-8a2b-123456789abc.rpvault',
+        planName: 'Family Base Plan',
+        config: DEFAULT_CONFIG,
+        linkedHandle: null,
+      }) === 'family-base-plan.rpvault',
+      'resolvePreferredVaultFileName should replace UUID with user plan name when no linked handle exists'
+    );
+    assert(
+      resolvePreferredVaultFileName({
+        vaultFileName: 'other.rpvault',
+        planName: 'Family Base Plan',
+        config: DEFAULT_CONFIG,
+        linkedHandle: {
+          name: 'existing-file.rpvault',
+          getFile: async () => ({} as File),
+          createWritable: async () => ({ write: async () => {}, close: async () => {} }),
+        },
+      }) === 'existing-file.rpvault',
+      'resolvePreferredVaultFileName should preserve linked handle name for in-place overwrite'
+    );
+
+    // Mock minimal DOM for downloadEncryptedVaultFile
+    let clickedAnchor: any = null;
+    const prevDoc = (globalThis as any).document;
+    try {
+      (globalThis as any).document = {
+        createElement: () => {
+          const attrs: Record<string, string> = {};
+          const el: any = {
+            style: {},
+            href: '',
+            download: '',
+            rel: '',
+            parentNode: null,
+            setAttribute: (k: string, v: string) => {
+              attrs[k] = v;
+            },
+            getAttribute: (k: string) => attrs[k],
+            click: () => {
+              clickedAnchor = el;
+            },
+          };
+          return el;
+        },
+        body: {
+          appendChild: (el: any) => {
+            el.parentNode = (globalThis as any).document.body;
+          },
+          removeChild: (el: any) => {
+            el.parentNode = null;
+          },
+        },
+      };
+
+      const sampleContent = JSON.stringify({ format: 'RetirePlanVault', version: 1 });
+      downloadEncryptedVaultFile(
+        sampleContent,
+        'c8f3b21a-7d9e-4f10-8a2b-123456789abc',
+        'John & Jane 2030'
+      );
+
+      assert(clickedAnchor !== null, 'Download anchor must be clicked');
+      assert(
+        clickedAnchor.download === 'john-jane-2030.rpvault',
+        `Expected user-named download file, got: ${clickedAnchor.download}`
+      );
+      assert(
+        clickedAnchor.href.startsWith('data:application/octet-stream;base64,'),
+        'Small vault downloads must use base64 data URI instead of blob: UUID URL'
+      );
+      const b64 = clickedAnchor.href.replace('data:application/octet-stream;base64,', '');
+      const decoded = Buffer.from(b64, 'base64').toString('utf8');
+      assert(decoded === sampleContent, 'Decoded base64 download payload must match original content');
+    } finally {
+      (globalThis as any).document = prevDoc;
     }
   });
 

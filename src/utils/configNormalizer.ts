@@ -45,6 +45,14 @@ export function normalizeConfig(parsed: unknown): PlannerConfig {
     rates: {
       ...DEFAULT_CONFIG.rates,
       ...safeRates,
+      federalTaxMethod:
+        safeRates.federalTaxMethod === 'flat' || safeRates.federalTaxMethod === 'progressive'
+          ? safeRates.federalTaxMethod
+          : DEFAULT_CONFIG.rates.federalTaxMethod,
+      filingStatus:
+        safeRates.filingStatus === 'single' || safeRates.filingStatus === 'mfj'
+          ? safeRates.filingStatus
+          : (safeScenario.hasSpouse === false ? 'single' : 'mfj'),
     },
     expenses: (() => {
       const baseExpDaily =

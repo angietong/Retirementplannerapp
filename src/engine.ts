@@ -15,6 +15,26 @@ import {
   PhaseExpenseMap,
 } from './types';
 import { ACA_FPL_BASE } from './defaultData';
+import {
+  calculateProgressiveAnnualTaxes,
+  isSocialSecuritySource,
+  resolveFederalTaxMethod,
+  resolveFilingStatus,
+} from './utils/federalTax';
+
+export {
+  IRS_ORDINARY_BRACKETS_2025,
+  IRS_STANDARD_DEDUCTION_2025,
+  IRS_LTCG_BRACKETS_2025,
+  IRS_SS_THRESHOLDS,
+  calculateProgressiveAnnualTaxes,
+  calculateTaxableSocialSecurity,
+  computeProgressiveOrdinaryFederalTax,
+  computeProgressiveLtcgTax,
+  getStandardDeduction,
+  resolveFederalTaxMethod,
+  resolveFilingStatus,
+} from './utils/federalTax';
 
 // Official IRS Uniform Lifetime Table (Publication 590-B, Table III for RMD calculation)
 export const IRS_UNIFORM_LIFETIME_DIVISORS: Record<number, number> = {
@@ -407,6 +427,10 @@ export function runSimulation(
   const daysWorked = (retDateObj.getTime() - startOfYear.getTime()) / (1000 * 60 * 60 * 24);
   const primaryWorkFrac = Math.max(0, Math.min(1, daysWorked / 365));
 
+  const federalTaxMethod = resolveFederalTaxMethod(rates);
+  const isProgressiveTax = federalTaxMethod === 'progressive';
+  const filingStatus = resolveFilingStatus(rates, hasSpouse);
+
   const incRate = Math.min(0.95, Math.max(0, rates.fedBracket + rates.stateRate));
   const cgEffRate = Math.min(0.95, Math.max(0, rates.capgainPct * rates.capgainRate));
   const getSourceMarginalTaxRate = (s: { taxType: string; accountType?: string; name: string; monthly: string }): number => {
@@ -631,6 +655,8 @@ export function runSimulation(
     const guaranteedBySource: Record<string, number> = {};
     let guarTotal = 0;
     let guarTaxable = 0;
+    let guarSsTotal = 0;
+    let guarNonSsTaxable = 0;
 
     processedSources.forEach(s => {
       if (s.isMonthly) {
@@ -649,6 +675,11 @@ export function runSimulation(
           guarTotal += payment;
           if (s.taxType === 'Income') {
             guarTaxable += payment;
+            if (isSocialSecuritySource(s.source)) {
+              guarSsTotal += payment;
+            } else {
+              guarNonSsTaxable += payment;
+            }
           }
         } else {
           guaranteedBySource[s.id] = 0;
@@ -796,10 +827,334 @@ export function runSimulation(
     let acaNonAgiWdUsed = 0;
     let isPhase0AcaIncomeOverride = false;
 
-    if (remNetNeeded > 0.01) {
+    if (isProgressiveTax) {
+      // -------------------------------------------------------------
+      // PROGRESSIVE IRS TAX FIXED-POINT SOLVER:
+      // Iteratively solves total living-expense + tax withdrawals so that
+      // Salary + Guaranteed + Living Withdrawals = Expenses + Exact Progressive Tax
+      // (preserving RMDs, ACA MAGI caps, Synchronized TD, and priority waterfall).
+      // -------------------------------------------------------------
+      const baseRmdWithdrawals: Record<string, number> = { ...withdrawalsBySource };
+      const baseTdByOwner = { ...tdWithdrawalByOwner };
+      let estLivingTax = 0;
+
+      for (let iter = 0; iter < 15; iter++) {
+        // Reset living draws to mandated RMD baseline each iteration
+        processedSources.forEach(s => {
+          withdrawalsBySource[s.id] = baseRmdWithdrawals[s.id] || 0;
+        });
+        tdWithdrawalByOwner.primary = baseTdByOwner.primary;
+        tdWithdrawalByOwner.spouse = baseTdByOwner.spouse;
+        isSynchronizedTdActive = false;
+        acaAgiConstrainedWd = 0;
+        acaNonAgiWdUsed = 0;
+        isPhase0AcaIncomeOverride = false;
+
+        const grossPortfolioCashNeeded = Math.max(
+          0,
+          yrExpenses + estLivingTax - (guarTotal + totalSalary)
+        );
+        let remCashNeeded = Math.max(0, grossPortfolioCashNeeded - rmdTotal);
+
+        if (remCashNeeded > 0.01) {
+          if (acaEnabled && isAcaApplicable) {
+            const unavoidableAgi = totalSalary + guarNonSsTaxable + guarSsTotal + rmdTotal;
+            const remainingAgiHeadroom = Math.max(0, acaTargetLimitForYear - unavoidableAgi);
+
+            const availableNonAgiBal = depletingAccessible
+              .filter(item => isSourceNonAgi(item.source))
+              .reduce((sum, item) => sum + getAvailBal(item.source.id, item.beginBal), 0);
+
+            const neededNonAgiBridge = Math.max(0, remCashNeeded - remainingAgiHeadroom);
+            const isPhase0ExceededAca =
+              phase === 0 &&
+              (unavoidableAgi >= acaTargetLimitForYear - 1.0 ||
+                unavoidableAgi + remCashNeeded >= acaTargetLimitForYear - 1.0 ||
+                (neededNonAgiBridge > 0 && neededNonAgiBridge > availableNonAgiBal));
+
+            let allowablePreTaxGross = 0;
+            if (isPhase0ExceededAca) {
+              allowablePreTaxGross = remCashNeeded;
+              isPhase0AcaIncomeOverride = true;
+            } else {
+              allowablePreTaxGross = Math.min(remCashNeeded, remainingAgiHeadroom);
+            }
+
+            const totalTdBal = primaryTdBal + spouseTdBal;
+            const tdToDraw = Math.min(allowablePreTaxGross, totalTdBal);
+
+            if (tdToDraw > 0) {
+              if (canBalanceTd && primaryTdBal > 0 && spouseTdBal > 0) {
+                isSynchronizedTdActive = true;
+                let primTarget = 0;
+                let spTarget = 0;
+
+                if (tdStrategyMethod === 'equal') {
+                  const half = tdToDraw / 2;
+                  primTarget = Math.min(primaryTdBal, half);
+                  spTarget = Math.min(spouseTdBal, half);
+                  let rem = tdToDraw - (primTarget + spTarget);
+                  if (rem > 0) {
+                    if (primaryTdBal > primTarget) {
+                      const add = Math.min(primaryTdBal - primTarget, rem);
+                      primTarget += add;
+                      rem -= add;
+                    }
+                    if (rem > 0 && spouseTdBal > spTarget) {
+                      spTarget += Math.min(spouseTdBal - spTarget, rem);
+                    }
+                  }
+                } else {
+                  primTarget = tdToDraw * (primaryTdBal / totalTdBal);
+                  spTarget = tdToDraw * (spouseTdBal / totalTdBal);
+                }
+
+                let primRem = primTarget;
+                primaryTdItems.forEach(item => {
+                  const avail = getAvailBal(item.source.id, item.beginBal);
+                  const wd = Math.min(avail, primRem);
+                  if (wd > 0) {
+                    withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                    primRem -= wd;
+                    tdWithdrawalByOwner.primary += wd;
+                  }
+                });
+
+                let spRem = spTarget;
+                spouseTdItems.forEach(item => {
+                  const avail = getAvailBal(item.source.id, item.beginBal);
+                  const wd = Math.min(avail, spRem);
+                  if (wd > 0) {
+                    withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                    spRem -= wd;
+                    tdWithdrawalByOwner.spouse += wd;
+                  }
+                });
+              } else {
+                let remTd = tdToDraw;
+                const allTd = depletingAccessible.filter(
+                  i => i.isTaxDeferred && getAvailBal(i.source.id, i.beginBal) > 0
+                );
+                allTd.forEach(item => {
+                  const avail = getAvailBal(item.source.id, item.beginBal);
+                  const wd = Math.min(avail, remTd);
+                  if (wd > 0) {
+                    withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                    remTd -= wd;
+                    if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
+                    else tdWithdrawalByOwner.primary += wd;
+                  }
+                });
+              }
+              remCashNeeded = Math.max(0, remCashNeeded - tdToDraw);
+              acaAgiConstrainedWd += tdToDraw;
+            }
+
+            // 2. Non-AGI sources (Cash and Roth)
+            if (remCashNeeded > 0.01) {
+              const nonAgiSources = depletingAccessible
+                .filter(item => isSourceNonAgi(item.source) && getAvailBal(item.source.id, item.beginBal) > 0)
+                .sort((a, b) => {
+                  const aIsCash = isSourceCash(a.source);
+                  const bIsCash = isSourceCash(b.source);
+                  if (acaConfig?.prioritizeCashBeforeRoth !== false) {
+                    if (aIsCash && !bIsCash) return -1;
+                    if (!aIsCash && bIsCash) return 1;
+                  } else {
+                    const aIsRoth = isSourceRoth(a.source);
+                    const bIsRoth = isSourceRoth(b.source);
+                    if (aIsRoth && !bIsRoth) return -1;
+                    if (!aIsRoth && bIsRoth) return 1;
+                  }
+                  return a.orderKey - b.orderKey;
+                });
+
+              nonAgiSources.forEach(item => {
+                if (remCashNeeded <= 0.01) return;
+                const avail = getAvailBal(item.source.id, item.beginBal);
+                const wd = Math.min(avail, remCashNeeded);
+                if (wd > 0) {
+                  withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                  remCashNeeded = Math.max(0, remCashNeeded - wd);
+                  acaNonAgiWdUsed += wd;
+                }
+              });
+            }
+
+            // 3. Brokerage / Capital gains accounts
+            if (remCashNeeded > 0.01) {
+              const brokerageSources = depletingAccessible.filter(
+                item => !item.isTaxDeferred && !isSourceNonAgi(item.source) && getAvailBal(item.source.id, item.beginBal) > 0
+              );
+              brokerageSources.forEach(item => {
+                if (remCashNeeded <= 0.01) return;
+                const avail = getAvailBal(item.source.id, item.beginBal);
+                const wd = Math.min(avail, remCashNeeded);
+                if (wd > 0) {
+                  withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                  remCashNeeded = Math.max(0, remCashNeeded - wd);
+                }
+              });
+            }
+
+            // 4. Safety net: remaining accessible balances
+            if (remCashNeeded > 0.01) {
+              depletingAccessible.forEach(item => {
+                if (remCashNeeded <= 0.01) return;
+                const avail = getAvailBal(item.source.id, item.beginBal);
+                const wd = Math.min(avail, remCashNeeded);
+                if (wd > 0) {
+                  withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                  remCashNeeded = Math.max(0, remCashNeeded - wd);
+                  if (item.isTaxDeferred) {
+                    if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
+                    else tdWithdrawalByOwner.primary += wd;
+                  }
+                }
+              });
+            }
+          } else if (canBalanceTd) {
+            const tdOrderKeys = [...primaryTdItems, ...spouseTdItems].map(i => i.orderKey);
+            const minTdOrderKey = Math.min(...tdOrderKeys);
+
+            // 1. Accessible non-tax-deferred sources ahead of tax-deferred tier
+            depletingAccessible
+              .filter(item => !item.isTaxDeferred && item.orderKey < minTdOrderKey)
+              .forEach(item => {
+                if (remCashNeeded <= 0.01) return;
+                const avail = getAvailBal(item.source.id, item.beginBal);
+                const wd = Math.min(avail, remCashNeeded);
+                if (wd > 0) {
+                  withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                  remCashNeeded = Math.max(0, remCashNeeded - wd);
+                }
+              });
+
+            // 2. Tax-deferred tier in tandem
+            if (remCashNeeded > 0.01) {
+              const totalTdBal = primaryTdBal + spouseTdBal;
+              const tdWithdrawalNeeded = Math.min(remCashNeeded, totalTdBal);
+
+              if (tdWithdrawalNeeded > 0) {
+                isSynchronizedTdActive = true;
+                let primaryTarget = 0;
+                let spouseTarget = 0;
+
+                if (tdStrategyMethod === 'equal') {
+                  const half = tdWithdrawalNeeded / 2;
+                  primaryTarget = Math.min(primaryTdBal, half);
+                  spouseTarget = Math.min(spouseTdBal, half);
+                  let rem = tdWithdrawalNeeded - (primaryTarget + spouseTarget);
+                  if (rem > 0) {
+                    if (primaryTdBal > primaryTarget) {
+                      const add = Math.min(primaryTdBal - primaryTarget, rem);
+                      primaryTarget += add;
+                      rem -= add;
+                    }
+                    if (rem > 0 && spouseTdBal > spouseTarget) {
+                      spouseTarget += Math.min(spouseTdBal - spouseTarget, rem);
+                    }
+                  }
+                } else {
+                  primaryTarget = totalTdBal > 0 ? tdWithdrawalNeeded * (primaryTdBal / totalTdBal) : 0;
+                  spouseTarget = totalTdBal > 0 ? tdWithdrawalNeeded * (spouseTdBal / totalTdBal) : 0;
+                }
+
+                let primRem = primaryTarget;
+                primaryTdItems.forEach(item => {
+                  const avail = getAvailBal(item.source.id, item.beginBal);
+                  const wd = Math.min(avail, primRem);
+                  if (wd > 0) {
+                    withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                    primRem -= wd;
+                    tdWithdrawalByOwner.primary += wd;
+                  }
+                });
+
+                let spRem = spouseTarget;
+                spouseTdItems.forEach(item => {
+                  const avail = getAvailBal(item.source.id, item.beginBal);
+                  const wd = Math.min(avail, spRem);
+                  if (wd > 0) {
+                    withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                    spRem -= wd;
+                    tdWithdrawalByOwner.spouse += wd;
+                  }
+                });
+
+                remCashNeeded = Math.max(0, remCashNeeded - tdWithdrawalNeeded);
+              }
+            }
+
+            // 3. Accessible non-tax-deferred sources after tax-deferred tier
+            depletingAccessible
+              .filter(item => !item.isTaxDeferred && item.orderKey >= minTdOrderKey)
+              .forEach(item => {
+                if (remCashNeeded <= 0.01) return;
+                const avail = getAvailBal(item.source.id, item.beginBal);
+                const wd = Math.min(avail, remCashNeeded);
+                if (wd > 0) {
+                  withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                  remCashNeeded = Math.max(0, remCashNeeded - wd);
+                }
+              });
+          } else {
+            // Standard sequential priority waterfall
+            depletingAccessible.forEach(item => {
+              if (remCashNeeded <= 0.01) return;
+              const avail = getAvailBal(item.source.id, item.beginBal);
+              const wd = Math.min(avail, remCashNeeded);
+              if (wd > 0) {
+                withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                remCashNeeded = Math.max(0, remCashNeeded - wd);
+                if (item.isTaxDeferred) {
+                  if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
+                  else tdWithdrawalByOwner.primary += wd;
+                }
+              }
+            });
+          }
+        }
+
+        // Evaluate exact progressive tax on this iteration's withdrawals
+        let iterOrdWd = 0;
+        let iterCgWd = 0;
+        processedSources.forEach(s => {
+          if (s.isMonthly) return;
+          const wd = withdrawalsBySource[s.id] || 0;
+          if (wd <= 0) return;
+          if (s.isTaxDef || s.taxType === 'Income') {
+            iterOrdWd += wd;
+          } else if (s.taxType === 'Capital Gain' || s.source.accountType === 'brokerage') {
+            iterCgWd += wd;
+          }
+        });
+
+        const iterTaxRes = calculateProgressiveAnnualTaxes({
+          ordinaryExclSS: totalSalary + guarNonSsTaxable + iterOrdWd,
+          ssBenefits: guarSsTotal,
+          capitalGains: iterCgWd * rates.capgainPct,
+          filingStatus,
+          primaryAge: age,
+          spouseAge,
+          hasSpouse,
+          cumInflation: cumGeneralInflation,
+          stateRate: rates.stateRate,
+        });
+
+        const diff = Math.abs(iterTaxRes.totalTax - estLivingTax);
+        estLivingTax = iterTaxRes.totalTax;
+        if (diff < 0.25) break;
+      }
+
+      // Compute exact RMD cash surplus (after covering living expenses and progressive taxes)
+      const cashShortfallBeforeRmd = Math.max(0, yrExpenses + estLivingTax - (guarTotal + totalSalary));
+      rmdSurplusReinvested = rmdTotal > 0 ? Math.max(0, rmdTotal - cashShortfallBeforeRmd) : 0;
+      rmdSurplusGross = rmdSurplusReinvested;
+    } else if (remNetNeeded > 0.01) {
       if (acaEnabled && isAcaApplicable) {
         // -------------------------------------------------------------
-        // ACA OPTIMIZED DRAWDOWN STRATEGY:
+        // ACA OPTIMIZED DRAWDOWN STRATEGY (Flat Rate Mode):
         // Cap AGI-generating draws to maintain ACA subsidy qualification,
         // bridging remaining net cash needs using Non-AGI accounts (Cash & Roth).
         // -------------------------------------------------------------
@@ -1168,10 +1523,50 @@ export function runSimulation(
         }
       }
 
+      let livingOrdWdForConv = 0;
+      let livingCgForConv = 0;
+      processedSources.forEach(s => {
+        if (s.isMonthly) return;
+        const wd = withdrawalsBySource[s.id] || 0;
+        if (wd <= 0) return;
+        if (s.isTaxDef || s.taxType === 'Income') {
+          livingOrdWdForConv += wd;
+        } else if (s.taxType === 'Capital Gain' || s.source.accountType === 'brokerage') {
+          livingCgForConv += wd * rates.capgainPct;
+        }
+      });
+
       const maxConversion = Math.min(bracketRoom, annualCap, availablePreTax, maxAllowedByAca);
       if (maxConversion > 100) {
         rothConvertedAmount = maxConversion;
-        rothConversionTax = maxConversion * totalConvRate;
+        if (isProgressiveTax) {
+          const baseOrdExclSS = totalSalary + guarNonSsTaxable + livingOrdWdForConv;
+          const taxBeforeConv = calculateProgressiveAnnualTaxes({
+            ordinaryExclSS: baseOrdExclSS,
+            ssBenefits: guarSsTotal,
+            capitalGains: livingCgForConv,
+            filingStatus,
+            primaryAge: age,
+            spouseAge,
+            hasSpouse,
+            cumInflation: cumGeneralInflation,
+            stateRate: rates.stateRate,
+          });
+          const taxAfterConv = calculateProgressiveAnnualTaxes({
+            ordinaryExclSS: baseOrdExclSS + maxConversion,
+            ssBenefits: guarSsTotal,
+            capitalGains: livingCgForConv,
+            filingStatus,
+            primaryAge: age,
+            spouseAge,
+            hasSpouse,
+            cumInflation: cumGeneralInflation,
+            stateRate: rates.stateRate,
+          });
+          rothConversionTax = Math.max(0, taxAfterConv.totalTax - taxBeforeConv.totalTax);
+        } else {
+          rothConversionTax = maxConversion * totalConvRate;
+        }
 
         if (hasSpouse) {
           // 2-Person Household: Convert equally (50% / 50%) from both people's tax-deferred accounts,
@@ -1294,6 +1689,22 @@ export function runSimulation(
         ? [...accessibleCashSources, ...accessibleBrokerageSources]
         : [...accessibleBrokerageSources, ...accessibleCashSources];
 
+      const baseOrdAfterConv =
+        totalSalary +
+        guarNonSsTaxable +
+        processedSources.reduce((sum, s) => {
+          if (s.isMonthly) return sum;
+          const wd = Math.max(0, (withdrawalsBySource[s.id] || 0) - (conversionDeductionsBySource[s.id] || 0));
+          return s.isTaxDef || s.taxType === 'Income' ? sum + wd : sum;
+        }, 0) +
+        rothConvertedAmount;
+      const baseCgBeforeOutsideTax =
+        processedSources.reduce((sum, s) => {
+          if (s.isMonthly) return sum;
+          const wd = withdrawalsBySource[s.id] || 0;
+          return s.taxType === 'Capital Gain' || s.source.accountType === 'brokerage' ? sum + wd : sum;
+        }, 0) * rates.capgainPct;
+
       for (const acct of outsideTaxSources) {
         if (taxRemaining <= 0.01) break;
         const curWd = withdrawalsBySource[acct.source.id] || 0;
@@ -1301,10 +1712,69 @@ export function runSimulation(
         if (avail <= 0) continue;
 
         const isBrok = acct.source.taxType === 'Capital Gain' || acct.source.accountType === 'brokerage';
-        const effRate = isBrok ? cgEffRate : 0;
-        const drawGross = Math.min(avail, taxRemaining / (1 - effRate));
+        let drawGross = 0;
+        let netTaxCovered = 0;
+
+        if (!isBrok || rates.capgainPct <= 0) {
+          drawGross = Math.min(avail, taxRemaining);
+          netTaxCovered = drawGross;
+        } else if (isProgressiveTax) {
+          const baseTax = calculateProgressiveAnnualTaxes({
+            ordinaryExclSS: baseOrdAfterConv,
+            ssBenefits: guarSsTotal,
+            capitalGains: baseCgBeforeOutsideTax,
+            filingStatus,
+            primaryAge: age,
+            spouseAge,
+            hasSpouse,
+            cumInflation: cumGeneralInflation,
+            stateRate: rates.stateRate,
+          }).totalTax;
+
+          // Solve drawGross such that drawGross - incrementalTax(drawGross) = taxRemaining
+          let estDraw = Math.min(avail, taxRemaining);
+          for (let k = 0; k < 8; k++) {
+            const newTax = calculateProgressiveAnnualTaxes({
+              ordinaryExclSS: baseOrdAfterConv,
+              ssBenefits: guarSsTotal,
+              capitalGains: baseCgBeforeOutsideTax + estDraw * rates.capgainPct,
+              filingStatus,
+              primaryAge: age,
+              spouseAge,
+              hasSpouse,
+              cumInflation: cumGeneralInflation,
+              stateRate: rates.stateRate,
+            }).totalTax;
+            const incTaxOnSale = Math.max(0, newTax - baseTax);
+            const nextDraw = Math.min(avail, taxRemaining + incTaxOnSale);
+            if (Math.abs(nextDraw - estDraw) < 0.25) {
+              estDraw = nextDraw;
+              break;
+            }
+            estDraw = nextDraw;
+          }
+          const finalSaleTax = Math.max(
+            0,
+            calculateProgressiveAnnualTaxes({
+              ordinaryExclSS: baseOrdAfterConv,
+              ssBenefits: guarSsTotal,
+              capitalGains: baseCgBeforeOutsideTax + estDraw * rates.capgainPct,
+              filingStatus,
+              primaryAge: age,
+              spouseAge,
+              hasSpouse,
+              cumInflation: cumGeneralInflation,
+              stateRate: rates.stateRate,
+            }).totalTax - baseTax
+          );
+          drawGross = estDraw;
+          netTaxCovered = Math.max(0, drawGross - finalSaleTax);
+        } else {
+          drawGross = Math.min(avail, taxRemaining / (1 - cgEffRate));
+          netTaxCovered = drawGross * (1 - cgEffRate);
+        }
+
         if (drawGross > 0) {
-          const netTaxCovered = drawGross * (1 - effRate);
           withdrawalsBySource[acct.source.id] = curWd + drawGross;
           taxPaidOutsideBySource[acct.source.id] = (taxPaidOutsideBySource[acct.source.id] || 0) + drawGross;
           taxRemaining = Math.max(0, taxRemaining - netTaxCovered);
@@ -1371,16 +1841,49 @@ export function runSimulation(
     const taxTarget = ordinaryLivingWd + taxableCapGains;
     const nonTaxTarget = taxFreeLivingWd + (capGainLivingWd * (1 - rates.capgainPct));
 
-    const fedConvRate = rothConfig?.targetBracketRate || rates.fedBracket;
-    const fedTax = (rates.fedBracket * taxableOrdinaryIncome) + (rothConvertedAmount * fedConvRate);
-    const stateTax = (rates.stateRate * taxableOrdinaryIncome) + (rothConvertedAmount * rates.stateRate);
-    const capGainTax = rates.capgainRate * taxableCapGains;
-    const totalTax = fedTax + stateTax + capGainTax;
+    let fedTax = 0;
+    let stateTax = 0;
+    let capGainTax = 0;
+    let totalTax = 0;
+    let federalMarginalRate = rates.fedBracket;
+    let effectiveTaxRate = 0;
+    let standardDeductionUsed = 0;
+    let taxableSocialSecurity = guarSsTotal;
+
+    if (isProgressiveTax) {
+      const progTax = calculateProgressiveAnnualTaxes({
+        ordinaryExclSS: totalSalary + guarNonSsTaxable + ordinaryLivingWd + rothConvertedAmount,
+        ssBenefits: guarSsTotal,
+        capitalGains: taxableCapGains,
+        filingStatus,
+        primaryAge: age,
+        spouseAge,
+        hasSpouse,
+        cumInflation: cumGeneralInflation,
+        stateRate: rates.stateRate,
+      });
+      fedTax = progTax.fedOrdinaryTax;
+      stateTax = progTax.stateTax;
+      capGainTax = progTax.fedCapGainTax;
+      totalTax = progTax.totalTax;
+      federalMarginalRate = progTax.marginalFedRate;
+      effectiveTaxRate = progTax.effectiveTaxRate;
+      standardDeductionUsed = progTax.standardDeduction;
+      taxableSocialSecurity = progTax.taxableSS;
+    } else {
+      const fedConvRate = rothConfig?.targetBracketRate || rates.fedBracket;
+      fedTax = (rates.fedBracket * taxableOrdinaryIncome) + (rothConvertedAmount * fedConvRate);
+      stateTax = (rates.stateRate * taxableOrdinaryIncome) + (rothConvertedAmount * rates.stateRate);
+      capGainTax = rates.capgainRate * taxableCapGains;
+      totalTax = fedTax + stateTax + capGainTax;
+      const totalGrossInflow = taxableOrdinaryIncome + taxableCapGains + rothConvertedAmount;
+      effectiveTaxRate = totalGrossInflow > 0 ? totalTax / totalGrossInflow : 0;
+    }
 
     totalTaxesPaid += totalTax;
     totalWithdrawals += wdTotal;
 
-    // ACA Healthcare Subsidy evaluation for this year
+    // ACA Healthcare Subsidy evaluation for this year (ACA MAGI includes 100% of Social Security)
     const acaMagi = taxableOrdinaryIncome + taxableCapGains + rothConvertedAmount;
     let acaQualified = false;
     let acaSubsidySavings = 0;
@@ -1490,6 +1993,10 @@ export function runSimulation(
       stateTax,
       capGainTax,
       totalTax,
+      federalMarginalRate,
+      effectiveTaxRate,
+      standardDeductionUsed,
+      taxableSocialSecurity,
       combEndBal,
       depleted,
       effectiveReturnRate: effInvestRate,
@@ -1700,7 +2207,9 @@ export function compareRothConversion(
     const rothRmd = y.rmdTotal ?? 0;
     if (baseRmd > 0 || rothRmd > 0) {
       const rmdDiff = Math.max(0, baseRmd - rothRmd);
-      const taxDiff = rmdDiff * (config.rates.fedBracket + config.rates.stateRate);
+      const marginalRate =
+        (baseY?.federalMarginalRate ?? config.rates.fedBracket) + config.rates.stateRate;
+      const taxDiff = rmdDiff * marginalRate;
       rmdLifetimeSavings += taxDiff;
       if (rmdDiff > peakRmdReduction) {
         peakRmdReduction = rmdDiff;

@@ -20,9 +20,13 @@ import {
   ensureFileHandleWritePermission,
   hasLegacyBrowserStorage,
   isEncryptedVaultText,
+  isRandomGeneratedFileName,
   pickOpenVaultFileHandle,
   pickSaveVaultFileHandle,
+  planNameToVaultFileName,
   readAndClearLegacyBrowserStorage,
+  resolvePreferredVaultFileName,
+  sanitizeVaultFileName,
   serializeVaultEnvelope,
   suggestVaultFileName,
   vaultFileNameToPlanName,
@@ -189,9 +193,7 @@ export function App() {
     origin: NewPlanOrigin;
   }) => {
     const cleanPlanName = planName.trim();
-    const normalizedFileName = fileName.endsWith(VAULT_FILE_EXTENSION)
-      ? fileName
-      : `${fileName}${VAULT_FILE_EXTENSION}`;
+    const normalizedFileName = sanitizeVaultFileName(fileName, cleanPlanName);
 
     const nextConfig: PlannerConfig =
       origin === 'fresh' ? JSON.parse(JSON.stringify(DEFAULT_CONFIG)) : config;
@@ -199,6 +201,9 @@ export function App() {
     const nextScenarioId: string | null = origin === 'fresh' ? null : activeScenarioId;
     const nextDollarMode: DollarDisplayMode = origin === 'fresh' ? 'nominal' : dollarMode;
     const nextPreset: StressPreset = origin === 'fresh' ? 'baseline' : activePreset;
+
+    // Pick save file handle BEFORE async PBKDF2 key derivation so browser user activation stays intact
+    const handle = await pickSaveVaultFileHandle(normalizedFileName);
 
     const keyMaterial = await deriveVaultKey(passphrase);
     const payload = buildVaultPayload({
@@ -212,16 +217,16 @@ export function App() {
     const envelope = await encryptVaultPayload(payload, keyMaterial);
     const serialized = serializeVaultEnvelope(envelope);
 
-    const handle = await pickSaveVaultFileHandle(normalizedFileName);
     if (handle) {
-      await writeToFileHandle(handle, serialized);
+      await writeToFileHandle(handle, serialized, false);
       setVaultFileHandle(handle);
       setVaultFileName(handle.name);
       setAutoSaveToFile(true);
     } else {
-      downloadEncryptedVaultFile(serialized, normalizedFileName);
+      downloadEncryptedVaultFile(serialized, normalizedFileName, cleanPlanName);
       setVaultFileHandle(null);
       setVaultFileName(normalizedFileName);
+      setAutoSaveToFile(false);
     }
 
     setConfig(nextConfig);
@@ -319,6 +324,23 @@ export function App() {
   const handleUnlockVault = async (file: PendingVaultFile, passphrase: string) => {
     const { payload, keyMaterial } = await decryptVaultText(file.content, passphrase);
     const resolvedPlanName = payload.planName || vaultFileNameToPlanName(file.fileName);
+
+    let canAutoSave = false;
+    if (file.handle) {
+      try {
+        canAutoSave = await ensureFileHandleWritePermission(file.handle, true);
+      } catch {
+        canAutoSave = false;
+      }
+    }
+
+    // If opened without a direct file handle and the file had a random UUID name, derive clean name from the user's plan name
+    const effectiveFileName = file.handle
+      ? file.handle.name
+      : isRandomGeneratedFileName(file.fileName)
+      ? planNameToVaultFileName(resolvedPlanName)
+      : sanitizeVaultFileName(file.fileName, resolvedPlanName);
+
     setConfig(payload.activeConfig);
     setSavedScenarios(payload.savedScenarios);
     setActiveScenarioId(payload.activeScenarioId);
@@ -329,14 +351,28 @@ export function App() {
     setActivePlanName(resolvedPlanName);
     setVaultKeyMaterial(keyMaterial);
     setVaultFileHandle(file.handle);
-    setVaultFileName(file.fileName);
+    setVaultFileName(effectiveFileName);
+    setAutoSaveToFile(canAutoSave);
     setLastSavedAt(payload.savedAt);
     setHasUnsavedChanges(false);
     setPreviousConfigBeforeWhatIf(null);
     setLastAppliedStrategyName(null);
     setExternalPendingFile(null);
-    showToast('success', `Opened plan "${resolvedPlanName}" (${file.fileName}).`);
+    showToast('success', `Opened plan "${resolvedPlanName}" (${effectiveFileName}).`);
   };
+
+  const handleRenameActivePlan = useCallback(
+    (newPlanName: string) => {
+      const trimmed = newPlanName.trim();
+      if (!trimmed) return;
+      setActivePlanName(trimmed);
+      if (!vaultFileHandle || isRandomGeneratedFileName(vaultFileName)) {
+        setVaultFileName(planNameToVaultFileName(trimmed));
+      }
+      setHasUnsavedChanges(true);
+    },
+    [vaultFileHandle, vaultFileName]
+  );
 
   const handleSaveVault = useCallback(async (): Promise<{
     mode: 'in-place' | 'download';
@@ -349,7 +385,12 @@ export function App() {
       return;
     }
 
-    const fileName = vaultFileName || suggestVaultFileName(config, false, activePlanName);
+    const fileName = resolvePreferredVaultFileName({
+      vaultFileName,
+      planName: activePlanName,
+      config,
+      linkedHandle: vaultFileHandle,
+    });
 
     // Acquire/verify write permission synchronously within the user gesture BEFORE async encryption
     let targetHandle = vaultFileHandle;
@@ -375,10 +416,10 @@ export function App() {
       setVaultFileName(targetHandle.name);
       setLastSavedAt(payload.savedAt);
       setHasUnsavedChanges(false);
-      showToast('success', `Saved encrypted changes to ${targetHandle.name}.`);
+      showToast('success', `Saved encrypted changes directly to ${targetHandle.name}.`);
       return { mode: 'in-place', fileName: targetHandle.name };
     } else {
-      downloadEncryptedVaultFile(serialized, fileName);
+      downloadEncryptedVaultFile(serialized, fileName, activePlanName);
       setVaultFileName(fileName);
       setLastSavedAt(payload.savedAt);
       setHasUnsavedChanges(false);
@@ -398,12 +439,17 @@ export function App() {
     const envelope = await encryptVaultPayload(payload, vaultKeyMaterial);
     const serialized = serializeVaultEnvelope(envelope);
     const backupName = suggestVaultFileName(config, true, activePlanName);
-    downloadEncryptedVaultFile(serialized, backupName);
+    downloadEncryptedVaultFile(serialized, backupName, activePlanName);
     showToast('success', `Encrypted backup downloaded (${backupName}).`);
   };
 
   const handleChangePassphrase = async (newPassphrase: string) => {
-    const fileName = vaultFileName || suggestVaultFileName(config, false, activePlanName);
+    const fileName = resolvePreferredVaultFileName({
+      vaultFileName,
+      planName: activePlanName,
+      config,
+      linkedHandle: vaultFileHandle,
+    });
     let targetHandle = vaultFileHandle;
     if (targetHandle) {
       const granted = await ensureFileHandleWritePermission(targetHandle, true);
@@ -426,7 +472,8 @@ export function App() {
       setVaultFileHandle(targetHandle);
       setVaultFileName(targetHandle.name);
     } else {
-      downloadEncryptedVaultFile(serialized, fileName);
+      downloadEncryptedVaultFile(serialized, fileName, activePlanName);
+      setVaultFileName(fileName);
     }
 
     setVaultKeyMaterial(newKeyMaterial);
@@ -1057,6 +1104,7 @@ export function App() {
         onToggleAutoSave={handleToggleAutoSave}
         onCreatePlanVault={handleCreatePlanVault}
         onUnlockVault={handleUnlockVault}
+        onRenamePlan={handleRenameActivePlan}
         onSaveVault={handleSaveVault}
         onDownloadBackupCopy={handleDownloadBackupCopy}
         onChangePassphrase={handleChangePassphrase}

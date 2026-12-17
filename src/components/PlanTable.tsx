@@ -263,8 +263,20 @@ export const PlanTable: React.FC<PlanTableProps> = ({
                       </td>
                       {showTaxBreakdown && (
                         <>
-                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          <td
+                            className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap"
+                            title={
+                              y.federalMarginalRate !== undefined
+                                ? `Marginal federal bracket: ${Math.round(y.federalMarginalRate * 100)}%`
+                                : undefined
+                            }
+                          >
                             {formatCurrency(fedTaxAdj)}
+                            {y.federalMarginalRate !== undefined && y.fedTax > 0 && (
+                              <span className="ml-1 text-[10px] text-slate-400">
+                                ({Math.round(y.federalMarginalRate * 100)}%)
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
                             {formatCurrency(stateTaxAdj)}
@@ -326,6 +338,40 @@ export const PlanTable: React.FC<PlanTableProps> = ({
 
                             {/* Key Event Callouts (flat subtle strips, no nested card clutter) */}
                             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+                              <div className="p-3 rounded-lg bg-white border border-slate-200 space-y-1">
+                                <div className="font-semibold text-slate-900">
+                                  Tax Summary ({config.rates.federalTaxMethod === 'flat' ? 'Flat Rate' : 'IRS Progressive'})
+                                </div>
+                                <div className="flex justify-between text-slate-700 tabular-nums">
+                                  <span>Fed / State / Cap Gain</span>
+                                  <span className="font-mono font-semibold text-slate-900">
+                                    {formatCurrency(fedTaxAdj)} / {formatCurrency(stateTaxAdj)} / {formatCurrency(capGainTaxAdj)}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between text-slate-600 tabular-nums text-[11px]">
+                                  <span>
+                                    Marginal Fed:{' '}
+                                    <span className="font-mono font-semibold text-slate-800">
+                                      {Math.round((y.federalMarginalRate ?? config.rates.fedBracket) * 100)}%
+                                    </span>
+                                  </span>
+                                  <span>
+                                    Effective Total:{' '}
+                                    <span className="font-mono font-semibold text-slate-800">
+                                      {((y.effectiveTaxRate ?? 0) * 100).toFixed(1)}%
+                                    </span>
+                                  </span>
+                                </div>
+                                {(y.standardDeductionUsed || 0) > 0 && (
+                                  <div className="text-[11px] text-slate-500 tabular-nums">
+                                    Std Deduction {formatCurrency((y.standardDeductionUsed || 0) / deflator)}
+                                    {(y.taxableSocialSecurity || 0) > 0
+                                      ? ` · Taxable SS ${formatCurrency((y.taxableSocialSecurity || 0) / deflator)}`
+                                      : ''}
+                                  </div>
+                                )}
+                              </div>
+
                               {(y.majorExpenses || 0) > 0 && (
                                 <div className="p-3 rounded-lg bg-amber-50/70 border border-amber-200 space-y-1">
                                   <div className="font-semibold text-amber-900">Scheduled Major Expenses</div>

@@ -6,6 +6,11 @@ import {
   runMonteCarloSimulation,
   IRS_UNIFORM_LIFETIME_DIVISORS,
   calculateAcaSubsidy,
+  getStandardDeduction,
+  computeProgressiveOrdinaryFederalTax,
+  computeProgressiveLtcgTax,
+  calculateTaxableSocialSecurity,
+  calculateProgressiveAnnualTaxes,
 } from '../src/engine';
 import { runWhatIfComparisons } from '../src/whatifEngine';
 import { StressPreset, AcaFplPreset } from '../src/types';
@@ -613,6 +618,138 @@ test('What-If Maximize Lifetime Spending scales all per-phase living amounts pro
     `Expected proportional scaling across phases (ret ratio ${ratioRet.toFixed(3)} vs rmd ratio ${ratioRmd.toFixed(3)})`
   );
   assert(maxSpend!.summary.fundsRunOutYear === null, 'maxSpending must remain funded through life horizon');
+});
+
+// -------------------------------------------------------------
+// 12. IRS PROGRESSIVE FEDERAL TAX CALCULATION
+// -------------------------------------------------------------
+console.log('\n12. IRS PROGRESSIVE FEDERAL TAX CALCULATION');
+
+test('Standard deduction includes base + Age 65+ add-ons and indexes with CPI', () => {
+  const mfjUnder65 = getStandardDeduction({
+    filingStatus: 'mfj',
+    primaryAge: 62,
+    spouseAge: 60,
+    hasSpouse: true,
+    cumInflation: 1,
+  });
+  const mfjBoth65 = getStandardDeduction({
+    filingStatus: 'mfj',
+    primaryAge: 66,
+    spouseAge: 65,
+    hasSpouse: true,
+    cumInflation: 1,
+  });
+  const single65 = getStandardDeduction({
+    filingStatus: 'single',
+    primaryAge: 65,
+    hasSpouse: false,
+    cumInflation: 1,
+  });
+  const single65Infl = getStandardDeduction({
+    filingStatus: 'single',
+    primaryAge: 65,
+    hasSpouse: false,
+    cumInflation: 1.5,
+  });
+
+  assert(mfjUnder65 === 30000, `Expected MFJ <65 std deduction 30000, got ${mfjUnder65}`);
+  assert(mfjBoth65 === 33200, `Expected MFJ both 65+ std deduction 33200, got ${mfjBoth65}`);
+  assert(single65 === 17000, `Expected Single 65+ std deduction 17000, got ${single65}`);
+  assert(Math.abs(single65Infl - 25500) < 0.01, `Expected CPI-indexed single 65+ deduction 25500, got ${single65Infl}`);
+});
+
+test('Progressive ordinary income brackets compute exact 2025 IRS tiered tax', () => {
+  // MFJ $100,000 taxable income:
+  // 10% of 23,850 = 2,385
+  // 12% of (96,950 - 23,850 = 73,100) = 8,772
+  // 22% of (100,000 - 96,950 = 3,050) = 671
+  // Total = 11,828; marginal = 22%
+  const mfjRes = computeProgressiveOrdinaryFederalTax(100000, 'mfj', 1);
+  assert(Math.abs(mfjRes.tax - 11828) < 0.01, `Expected MFJ tax $11,828 on $100k taxable, got ${mfjRes.tax}`);
+  assert(mfjRes.marginalRate === 0.22, `Expected 22% marginal rate, got ${mfjRes.marginalRate}`);
+
+  // Single $50,000 taxable income:
+  // 10% of 11,925 = 1,192.50
+  // 12% of (48,475 - 11,925 = 36,550) = 4,386.00
+  // 22% of (50,000 - 48,475 = 1,525) = 335.50
+  // Total = 5,914.00; marginal = 22%
+  const singleRes = computeProgressiveOrdinaryFederalTax(50000, 'single', 1);
+  assert(Math.abs(singleRes.tax - 5914) < 0.01, `Expected Single tax $5,914 on $50k taxable, got ${singleRes.tax}`);
+  assert(singleRes.marginalRate === 0.22, `Expected 22% marginal rate, got ${singleRes.marginalRate}`);
+});
+
+test('IRC §86 Social Security provisional-income taxability computes 0%, 50%, and 85% tiers', () => {
+  // MFJ: provisional = otherAgi + 0.5 * ss; base1 = 32k, base2 = 44k
+  const tax0 = calculateTaxableSocialSecurity(30000, 10000, 'mfj'); // prov = 25k <= 32k -> 0
+  const tax50 = calculateTaxableSocialSecurity(30000, 25000, 'mfj'); // prov = 40k -> 0.5 * (40k - 32k) = 4,000
+  const tax85 = calculateTaxableSocialSecurity(30000, 100000, 'mfj'); // prov = 115k -> capped at 85% * 30k = 25,500
+  assert(tax0 === 0, `Expected $0 taxable SS below $32k provisional, got ${tax0}`);
+  assert(Math.abs(tax50 - 4000) < 0.01, `Expected $4,000 taxable SS in 50% tier, got ${tax50}`);
+  assert(Math.abs(tax85 - 25500) < 0.01, `Expected $25,500 (85% cap) taxable SS at high AGI, got ${tax85}`);
+});
+
+test('Progressive LTCG stacks on top of ordinary taxable income across 0% / 15% / 20% tiers', () => {
+  // MFJ: 0% up to $96,700. With $60,000 ordinary taxable and $50,000 LTCG:
+  // $36,700 taxed at 0% = $0; remaining $13,300 taxed at 15% = $1,995
+  const cgRes = computeProgressiveLtcgTax(60000, 50000, 'mfj', 1);
+  assert(Math.abs(cgRes.tax - 1995) < 0.01, `Expected $1,995 stacked LTCG tax, got ${cgRes.tax}`);
+  assert(cgRes.marginalLtcgRate === 0.15, `Expected 15% marginal LTCG rate, got ${cgRes.marginalLtcgRate}`);
+
+  // Unused standard deduction offsets capital gains before LTCG brackets apply
+  const lowOrd = calculateProgressiveAnnualTaxes({
+    ordinaryExclSS: 10000,
+    ssBenefits: 0,
+    capitalGains: 50000,
+    filingStatus: 'mfj',
+    primaryAge: 62,
+    spouseAge: 62,
+    hasSpouse: true,
+    cumInflation: 1,
+    stateRate: 0,
+  });
+  assert(lowOrd.fedOrdinaryTax === 0, 'Ordinary income under std deduction should owe $0 fed ordinary tax');
+  assert(lowOrd.fedCapGainTax === 0, 'Remaining $30k capital gains below $96.7k 0% LTCG ceiling should owe $0 LTCG tax');
+});
+
+test('Progressive mode yields realistic lower federal tax than flat 22% and conserves annual cash flow', () => {
+  const progRes = runSimulation(
+    { ...DEFAULT_CONFIG, rates: { ...DEFAULT_CONFIG.rates, federalTaxMethod: 'progressive', filingStatus: 'mfj' } },
+    'baseline'
+  );
+  const flatRes = runSimulation(
+    { ...DEFAULT_CONFIG, rates: { ...DEFAULT_CONFIG.rates, federalTaxMethod: 'flat' } },
+    'baseline'
+  );
+
+  assert(
+    progRes.summary.totalTaxesPaid < flatRes.summary.totalTaxesPaid,
+    `Expected progressive lifetime taxes ($${Math.round(progRes.summary.totalTaxesPaid)}) to be lower than flat 22% ($${Math.round(flatRes.summary.totalTaxesPaid)})`
+  );
+
+  // Verify exact cash-flow conservation across ALL fully retired, non-depleted, non-Roth years with withdrawals
+  // (including RMD surplus reinvestment years: Inflow - Reinvested RMD Surplus == Expenses + Total Tax)
+  const retiredYearsWithWd = progRes.years.filter(
+    y =>
+      y.salary === 0 &&
+      y.wdTotal > 0 &&
+      !y.depleted &&
+      (y.rothConvertedAmount || 0) === 0
+  );
+  assert(retiredYearsWithWd.length >= 25, `Expected at least 25 retired withdrawal years, got ${retiredYearsWithWd.length}`);
+  for (const y of retiredYearsWithWd) {
+    const netSpendableInflow = y.salary + y.guarTotal + y.wdTotal - (y.rmdSurplusReinvested || 0);
+    const outflow = y.expenses + y.totalTax;
+    assert(
+      Math.abs(netSpendableInflow - outflow) < 5,
+      `Cash conservation mismatch in ${y.calYear}: netInflow=${netSpendableInflow.toFixed(2)}, outflow=${outflow.toFixed(2)}`
+    );
+    assert(y.standardDeductionUsed !== undefined && y.standardDeductionUsed > 0, `Year ${y.calYear} should record standardDeductionUsed`);
+    assert(y.federalMarginalRate !== undefined, `Year ${y.calYear} should record federalMarginalRate`);
+    assert(y.effectiveTaxRate !== undefined, `Year ${y.calYear} should record effectiveTaxRate`);
+  }
+  console.log('     -> Progressive Lifetime Tax: $' + Math.round(progRes.summary.totalTaxesPaid).toLocaleString());
+  console.log('     -> Flat 22% Lifetime Tax:    $' + Math.round(flatRes.summary.totalTaxesPaid).toLocaleString());
 });
 
 console.log('\n===============================================================');
