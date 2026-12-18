@@ -140,6 +140,9 @@ export const InputsSection: React.FC<InputsSectionProps> = ({
       amount: sample?.amount ?? 30000,
       inflationAdjusted: sample?.inflationAdjusted ?? true,
       notes: sample?.notes ?? '',
+      ...(sample?.fundingSources && sample.fundingSources.length > 0
+        ? { fundingSources: sample.fundingSources }
+        : {}),
     };
 
     onChange({
@@ -207,9 +210,18 @@ export const InputsSection: React.FC<InputsSectionProps> = ({
   };
 
   const removeSource = (id: string) => {
+    const cleanedMajorExpenses = (config.majorExpenses || []).map(exp => {
+      if (!exp.fundingSources || exp.fundingSources.length === 0) return exp;
+      const remaining = exp.fundingSources.filter(a => a.sourceId !== id);
+      return {
+        ...exp,
+        fundingSources: remaining.length > 0 ? remaining : undefined,
+      };
+    });
     onChange({
       ...config,
       sources: config.sources.filter(s => s.id !== id),
+      majorExpenses: cleanedMajorExpenses,
     });
   };
 

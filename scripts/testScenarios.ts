@@ -333,6 +333,10 @@ export const ALL_ACCOUNT_TYPES_COUPLE: PlannerConfig = {
       amount: 32000,
       inflationAdjusted: true,
       notes: 'Inflation-adjusted home improvement',
+      fundingSources: [
+        { sourceId: 'all-cash-joint', percentage: 60 },
+        { sourceId: 'all-brok-joint', percentage: 40 },
+      ],
     },
     {
       id: 'all-maj-2',

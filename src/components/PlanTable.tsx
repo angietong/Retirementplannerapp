@@ -373,12 +373,26 @@ export const PlanTable: React.FC<PlanTableProps> = ({
                               </div>
 
                               {(y.majorExpenses || 0) > 0 && (
-                                <div className="p-3 rounded-lg bg-amber-50/70 border border-amber-200 space-y-1">
+                                <div className="p-3 rounded-lg bg-amber-50/70 border border-amber-200 space-y-1.5">
                                   <div className="font-semibold text-amber-900">Scheduled Major Expenses</div>
                                   {y.majorExpensesList?.map((m, idx) => (
-                                    <div key={idx} className="flex justify-between text-amber-950 tabular-nums">
-                                      <span className="truncate">{m.name}</span>
-                                      <span className="font-mono font-semibold">{formatCurrency(m.amount / deflator)}</span>
+                                    <div key={idx} className="space-y-0.5">
+                                      <div className="flex justify-between text-amber-950 tabular-nums">
+                                        <span className="truncate font-medium">{m.name}</span>
+                                        <span className="font-mono font-semibold">{formatCurrency(m.amount / deflator)}</span>
+                                      </div>
+                                      {m.fundingBreakdown && m.fundingBreakdown.length > 0 && (
+                                        <div className="pl-2.5 border-l-2 border-amber-300/80 space-y-0.5">
+                                          {m.fundingBreakdown.map(fb => (
+                                            <div key={fb.sourceId} className="flex justify-between text-[11px] text-amber-900/85 tabular-nums">
+                                              <span className="truncate">
+                                                {fb.sourceName} ({fb.pct}%)
+                                              </span>
+                                              <span className="font-mono">{formatCurrency(fb.amount / deflator)}</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
                                     </div>
                                   ))}
                                 </div>

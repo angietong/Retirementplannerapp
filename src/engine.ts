@@ -568,7 +568,17 @@ export function runSimulation(
 
     // Major expenses calculation for specified age (triggers strictly once per expense)
     let yrMajorExpenses = 0;
-    const yrMajorExpensesList: { name: string; amount: number }[] = [];
+    const yrMajorExpensesList: {
+      name: string;
+      amount: number;
+      fundingBreakdown?: { sourceId: string; sourceName: string; amount: number; pct: number }[];
+    }[] = [];
+    const designatedMajorNetTargetBySource: Record<string, number> = {};
+    const triggeredCustomMajorEntries: {
+      listIdx: number;
+      nominalAmount: number;
+      splits: { sourceId: string; sourceName: string; pct: number; targetNet: number }[];
+    }[] = [];
 
     if (config.majorExpenses && config.majorExpenses.length > 0) {
       config.majorExpenses.forEach((m, idx) => {
@@ -580,10 +590,49 @@ export function runSimulation(
           triggeredMajorExpenseIndices.add(idx);
           const nominalAmount = m.inflationAdjusted !== false ? m.amount * cumGeneralInflation : m.amount;
           yrMajorExpenses += nominalAmount;
+          const listIdx = yrMajorExpensesList.length;
           yrMajorExpensesList.push({
             name: m.name || 'Major Expense',
             amount: nominalAmount,
           });
+
+          if (m.fundingSources && m.fundingSources.length > 0) {
+            const validEntries: { sourceId: string; sourceName: string; pct: number }[] = [];
+            const seenPctBySource = new Map<string, { sourceName: string; pct: number }>();
+            for (const alloc of m.fundingSources) {
+              if (!alloc || !alloc.sourceId || !Number.isFinite(alloc.percentage) || alloc.percentage <= 0) continue;
+              const match = processedSources.find(
+                ps => ps.id === alloc.sourceId && !ps.isMonthly && (hasSpouse || ps.owner !== 'spouse')
+              );
+              if (!match) continue;
+              const prev = seenPctBySource.get(match.id);
+              seenPctBySource.set(match.id, {
+                sourceName: match.source.name,
+                pct: (prev?.pct || 0) + alloc.percentage,
+              });
+            }
+            seenPctBySource.forEach((val, sourceId) => {
+              validEntries.push({ sourceId, sourceName: val.sourceName, pct: val.pct });
+            });
+
+            const rawPctSum = validEntries.reduce((sum, e) => sum + e.pct, 0);
+            if (rawPctSum > 0) {
+              const normFactor = rawPctSum > 100 ? 100 / rawPctSum : 1;
+              const splits = validEntries.map(e => {
+                const effPct = e.pct * normFactor;
+                const targetNet = nominalAmount * (effPct / 100);
+                designatedMajorNetTargetBySource[e.sourceId] =
+                  (designatedMajorNetTargetBySource[e.sourceId] || 0) + targetNet;
+                return {
+                  sourceId: e.sourceId,
+                  sourceName: e.sourceName,
+                  pct: effPct,
+                  targetNet,
+                };
+              });
+              triggeredCustomMajorEntries.push({ listIdx, nominalAmount, splits });
+            }
+          }
         }
       });
     }
@@ -812,20 +861,30 @@ export function runSimulation(
 
     let isSynchronizedTdActive = false;
 
-    // Synchronized multi-member tax-deferred strategy check (using remaining balances after RMDs)
+    // Synchronized multi-member tax-deferred strategy helper (computed live after RMDs & custom major draws)
     const tdStrategyEnabled = config.taxDeferredStrategy?.enabled ?? true;
     const tdStrategyMethod = config.taxDeferredStrategy?.method ?? 'proportional';
 
-    const primaryTdItems = depletingAccessible.filter(
-      item => item.isTaxDeferred && item.owner !== 'spouse' && getAvailBal(item.source.id, item.beginBal) > 0
-    );
-    const spouseTdItems = depletingAccessible.filter(
-      item => item.isTaxDeferred && item.owner === 'spouse' && getAvailBal(item.source.id, item.beginBal) > 0
-    );
+    const getTdSnapshot = () => {
+      const pItems = depletingAccessible.filter(
+        item => item.isTaxDeferred && item.owner !== 'spouse' && getAvailBal(item.source.id, item.beginBal) > 0
+      );
+      const sItems = depletingAccessible.filter(
+        item => item.isTaxDeferred && item.owner === 'spouse' && getAvailBal(item.source.id, item.beginBal) > 0
+      );
+      const pBal = pItems.reduce((acc, item) => acc + getAvailBal(item.source.id, item.beginBal), 0);
+      const sBal = sItems.reduce((acc, item) => acc + getAvailBal(item.source.id, item.beginBal), 0);
+      return {
+        primaryTdItems: pItems,
+        spouseTdItems: sItems,
+        primaryTdBal: pBal,
+        spouseTdBal: sBal,
+        canBalanceTd: tdStrategyEnabled && hasSpouse && pBal > 0 && sBal > 0,
+      };
+    };
 
-    const primaryTdBal = primaryTdItems.reduce((acc, item) => acc + getAvailBal(item.source.id, item.beginBal), 0);
-    const spouseTdBal = spouseTdItems.reduce((acc, item) => acc + getAvailBal(item.source.id, item.beginBal), 0);
-    const canBalanceTd = tdStrategyEnabled && hasSpouse && primaryTdBal > 0 && spouseTdBal > 0;
+    const customMajorNetRequested = Object.values(designatedMajorNetTargetBySource).reduce((a, b) => a + b, 0);
+    let majorExpenseWithdrawalsBySource: Record<string, number> = {};
 
     // ACA Healthcare Subsidy Optimization Pre-Medicare Check
     const isPrimaryPreMedicare = age < acaEndAge;
@@ -844,7 +903,8 @@ export function runSimulation(
       // PROGRESSIVE IRS TAX FIXED-POINT SOLVER:
       // Iteratively solves total living-expense + tax withdrawals so that
       // Salary + Guaranteed + Living Withdrawals = Expenses + Exact Progressive Tax
-      // (preserving RMDs, ACA MAGI caps, Synchronized TD, and priority waterfall).
+      // (preserving RMDs, custom major expense allocations, ACA MAGI caps,
+      // Synchronized TD, and priority waterfall).
       // -------------------------------------------------------------
       const baseRmdWithdrawals: Record<string, number> = { ...withdrawalsBySource };
       const baseTdByOwner = { ...tdWithdrawalByOwner };
@@ -861,6 +921,7 @@ export function runSimulation(
         acaAgiConstrainedWd = 0;
         acaNonAgiWdUsed = 0;
         isPhase0AcaIncomeOverride = false;
+        majorExpenseWithdrawalsBySource = {};
 
         const grossPortfolioCashNeeded = Math.max(
           0,
@@ -868,9 +929,40 @@ export function runSimulation(
         );
         let remCashNeeded = Math.max(0, grossPortfolioCashNeeded - rmdTotal);
 
+        // 0. User-designated Major Expense withdrawals (custom account & % splits)
+        let designatedMajorMagi = 0;
+        if (customMajorNetRequested > 0.01 && remCashNeeded > 0.01) {
+          const majorScale = Math.min(1, remCashNeeded / customMajorNetRequested);
+          depletingAccessible.forEach(item => {
+            const rawTarget = designatedMajorNetTargetBySource[item.source.id] || 0;
+            if (rawTarget <= 0 || remCashNeeded <= 0.01) return;
+            const targetDraw = rawTarget * majorScale;
+            const avail = getAvailBal(item.source.id, item.beginBal);
+            const wd = Math.min(avail, targetDraw, remCashNeeded);
+            if (wd > 0) {
+              withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+              majorExpenseWithdrawalsBySource[item.source.id] =
+                (majorExpenseWithdrawalsBySource[item.source.id] || 0) + wd;
+              remCashNeeded = Math.max(0, remCashNeeded - wd);
+              if (item.isTaxDeferred) {
+                if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
+                else tdWithdrawalByOwner.primary += wd;
+                designatedMajorMagi += wd;
+              } else if (item.source.taxType === 'Income') {
+                designatedMajorMagi += wd;
+              } else if (item.source.taxType === 'Capital Gain' || item.source.accountType === 'brokerage') {
+                designatedMajorMagi += wd * rates.capgainPct;
+              }
+            }
+          });
+        }
+
+        const { primaryTdItems, spouseTdItems, primaryTdBal, spouseTdBal, canBalanceTd } = getTdSnapshot();
+
         if (remCashNeeded > 0.01) {
           if (acaEnabled && isAcaApplicable) {
-            const unavoidableAgi = totalSalary + guarNonSsTaxable + guarSsTotal + guarTaxableCapGains + rmdTotal;
+            const unavoidableAgi =
+              totalSalary + guarNonSsTaxable + guarSsTotal + guarTaxableCapGains + rmdTotal + designatedMajorMagi;
             const remainingAgiHeadroom = Math.max(0, acaTargetLimitForYear - unavoidableAgi);
 
             const availableNonAgiBal = depletingAccessible
@@ -1168,13 +1260,45 @@ export function runSimulation(
       rmdSurplusReinvested = rmdTotal > 0 ? Math.max(0, rmdTotal - cashShortfallBeforeRmd) : 0;
       rmdSurplusGross = rmdSurplusReinvested;
     } else if (remNetNeeded > 0.01) {
-      if (acaEnabled && isAcaApplicable) {
+      // 0. User-designated Major Expense withdrawals (Flat Rate Mode: grossed up for account tax)
+      let designatedMajorMagi = 0;
+      if (customMajorNetRequested > 0.01) {
+        const majorScale = Math.min(1, remNetNeeded / customMajorNetRequested);
+        depletingAccessible.forEach(item => {
+          const rawTargetNet = designatedMajorNetTargetBySource[item.source.id] || 0;
+          if (rawTargetNet <= 0 || remNetNeeded <= 0.01) return;
+          const targetNet = Math.min(rawTargetNet * majorScale, remNetNeeded);
+          const rate = getSourceMarginalTaxRate(item.source);
+          const avail = getAvailBal(item.source.id, item.beginBal);
+          const grossNeeded = targetNet / (1 - rate);
+          const wd = Math.min(avail, grossNeeded);
+          if (wd > 0) {
+            withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+            majorExpenseWithdrawalsBySource[item.source.id] =
+              (majorExpenseWithdrawalsBySource[item.source.id] || 0) + wd;
+            remNetNeeded = Math.max(0, remNetNeeded - wd * (1 - rate));
+            if (item.isTaxDeferred) {
+              if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
+              else tdWithdrawalByOwner.primary += wd;
+              designatedMajorMagi += wd;
+            } else if (item.source.taxType === 'Income') {
+              designatedMajorMagi += wd;
+            } else if (item.source.taxType === 'Capital Gain' || item.source.accountType === 'brokerage') {
+              designatedMajorMagi += wd * rates.capgainPct;
+            }
+          }
+        });
+      }
+
+      const { primaryTdItems, spouseTdItems, primaryTdBal, spouseTdBal, canBalanceTd } = getTdSnapshot();
+
+      if (remNetNeeded > 0.01 && acaEnabled && isAcaApplicable) {
         // -------------------------------------------------------------
         // ACA OPTIMIZED DRAWDOWN STRATEGY (Flat Rate Mode):
         // Cap AGI-generating draws to maintain ACA subsidy qualification,
         // bridging remaining net cash needs using Non-AGI accounts (Cash & Roth).
         // -------------------------------------------------------------
-        const unavoidableAgi = totalSalary + guarTaxable + guarTaxableCapGains + rmdTotal;
+        const unavoidableAgi = totalSalary + guarTaxable + guarTaxableCapGains + rmdTotal + designatedMajorMagi;
         const preTaxGrossForRemNet = remNetNeeded / (1 - incRate);
         const totalIncomeWithWd = unavoidableAgi + preTaxGrossForRemNet;
         const remainingAgiHeadroom = Math.max(0, acaTargetLimitForYear - unavoidableAgi);
@@ -1348,7 +1472,7 @@ export function runSimulation(
             }
           });
         }
-      } else if (canBalanceTd) {
+      } else if (remNetNeeded > 0.01 && canBalanceTd) {
         // Find the priority order bounds for the tax-deferred tier
         const tdOrderKeys = [...primaryTdItems, ...spouseTdItems].map(i => i.orderKey);
         const minTdOrderKey = Math.min(...tdOrderKeys);
@@ -1437,7 +1561,7 @@ export function runSimulation(
               remNetNeeded = Math.max(0, remNetNeeded - wd * (1 - rate));
             }
           });
-      } else {
+      } else if (remNetNeeded > 0.01) {
         // Standard sequential priority waterfall with exact source-specific tax gross-up
         depletingAccessible.forEach(item => {
           if (remNetNeeded <= 0.01) return;
@@ -1458,6 +1582,28 @@ export function runSimulation(
           }
         });
       }
+    }
+
+    // Attach actual designated funding breakdown to each triggered custom major expense
+    if (triggeredCustomMajorEntries.length > 0) {
+      triggeredCustomMajorEntries.forEach(entry => {
+        const breakdown = entry.splits
+          .map(sp => {
+            const totalTargetForSource = designatedMajorNetTargetBySource[sp.sourceId] || 0;
+            const totalActualDrawnForSource = majorExpenseWithdrawalsBySource[sp.sourceId] || 0;
+            const share = totalTargetForSource > 0 ? sp.targetNet / totalTargetForSource : 0;
+            return {
+              sourceId: sp.sourceId,
+              sourceName: sp.sourceName,
+              amount: totalActualDrawnForSource * share,
+              pct: Math.round(sp.pct * 10) / 10,
+            };
+          })
+          .filter(b => b.amount > 0.01 || b.pct > 0);
+        if (breakdown.length > 0) {
+          yrMajorExpensesList[entry.listIdx].fundingBreakdown = breakdown;
+        }
+      });
     }
 
     const activeSourcesForHousehold = hasSpouse
@@ -2012,6 +2158,8 @@ export function runSimulation(
       medicalExpenses: yrMedicalExpenses,
       majorExpenses: yrMajorExpenses,
       majorExpensesList: yrMajorExpensesList,
+      majorExpenseWithdrawalsBySource:
+        Object.keys(majorExpenseWithdrawalsBySource).length > 0 ? majorExpenseWithdrawalsBySource : undefined,
       isMedicareActive,
       guarTotal,
       guarTaxable,

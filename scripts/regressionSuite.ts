@@ -712,6 +712,258 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
   assert(diffAt62 > 45000, `Inflated major expense ($45k) grew with inflation at age 62 (actual=${diffAt62.toFixed(0)})`);
   assertApprox(diffAt66, 20000, 0.05, 'Fixed nominal major expense ($20k) fired at exact $20,000 at age 66');
 
+  // 2k. Custom Major Expense Funding Sources & % Splits
+  {
+    for (const method of ['progressive', 'flat'] as const) {
+      const customMajCfg: PlannerConfig = {
+        ...DEFAULT_CONFIG,
+        scenario: {
+          ...DEFAULT_CONFIG.scenario,
+          birthDate: '1970-01-01',
+          retDate: '2030-01-01', // Age 60
+          currSalary: 0,
+          retSalary: 0,
+          hasSpouse: false,
+        },
+        rates: {
+          ...DEFAULT_CONFIG.rates,
+          federalTaxMethod: method,
+          filingStatus: 'single',
+          inflationRate: 0,
+          medicalInflationRate: 0,
+          investRate: 0,
+          fedBracket: 0.22,
+          stateRate: 0.05,
+          capgainPct: 0.5,
+          capgainRate: 0.15,
+        },
+        expenses: {
+          ...DEFAULT_CONFIG.expenses,
+          expDaily: 3000, // $36k/yr living
+          expMedPremium: 0,
+          expMedOop: 0,
+          hasMedicarePostExp: false,
+        },
+        sources: [
+          {
+            id: 'cm-401k',
+            name: 'Primary 401k',
+            balance: 500000,
+            priority: 1, // Priority 1 handles regular living expenses
+            monthly: 'N',
+            taxType: 'Income',
+            annualPayment: 0,
+            startAge: 55,
+            owner: 'primary',
+            accountType: '401k',
+          },
+          {
+            id: 'cm-brok',
+            name: 'Taxable Brokerage',
+            balance: 200000,
+            priority: 2,
+            monthly: 'N',
+            taxType: 'Capital Gain',
+            annualPayment: 0,
+            startAge: 50,
+            owner: 'primary',
+            accountType: 'brokerage',
+          },
+          {
+            id: 'cm-cash',
+            name: 'High-Yield Cash',
+            balance: 200000,
+            priority: 3, // Lowest priority — should ONLY be drawn via custom major split!
+            monthly: 'N',
+            taxType: 'N/a',
+            annualPayment: 0,
+            startAge: 50,
+            owner: 'primary',
+            accountType: 'cash',
+          },
+        ],
+        majorExpenses: [
+          {
+            id: 'cm-exp-1',
+            name: 'Kitchen Remodel',
+            age: 61,
+            amount: 50000,
+            inflationAdjusted: false,
+            fundingSources: [
+              { sourceId: 'cm-cash', percentage: 60 }, // $30,000 net
+              { sourceId: 'cm-brok', percentage: 40 }, // $20,000 net
+            ],
+          },
+        ],
+        projectionYears: 5,
+      };
+
+      const sim = runSimulation(customMajCfg, 'baseline');
+      assertSimulationInvariants(customMajCfg, 'baseline', sim, `custom-major-split-${method}`);
+      const yr61 = sim.years.find(y => Math.floor(y.age) === 61)!;
+
+      // Exact 60% ($30k) from Cash
+      assertApprox(
+        yr61.withdrawalsBySource['cm-cash'],
+        30000,
+        0.5,
+        `Custom major split (${method}): exact 60% ($30k) withdrawn from Cash`
+      );
+      // Brokerage: $20k in progressive, $20k / (1 - 0.5*0.15) = $21,621.62 in flat
+      const expectedBrok = method === 'flat' ? 20000 / (1 - 0.5 * 0.15) : 20000;
+      assertApprox(
+        yr61.withdrawalsBySource['cm-brok'],
+        expectedBrok,
+        0.5,
+        `Custom major split (${method}): exact 40% withdrawn from Brokerage`
+      );
+      // Living expenses still came from Priority 1 (401k)
+      assert(
+        yr61.withdrawalsBySource['cm-401k'] >= 36000,
+        `Custom major split (${method}): regular living expenses still funded from Priority 1 401k`
+      );
+      // Funding breakdown recorded on year row
+      assert(
+        (yr61.majorExpensesList?.[0]?.fundingBreakdown?.length ?? 0) === 2,
+        `Custom major split (${method}): fundingBreakdown records both designated accounts`
+      );
+    }
+
+    // Over-100% normalization (60% + 60% = 120% -> scaled to 50%/50% = $25k/$25k)
+    const overPctCfg: PlannerConfig = {
+      ...DEFAULT_CONFIG,
+      scenario: { ...DEFAULT_CONFIG.scenario, birthDate: '1970-01-01', retDate: '2030-01-01', currSalary: 0, retSalary: 0, hasSpouse: false },
+      rates: { ...DEFAULT_CONFIG.rates, federalTaxMethod: 'progressive', filingStatus: 'single', inflationRate: 0, medicalInflationRate: 0, investRate: 0 },
+      expenses: { ...DEFAULT_CONFIG.expenses, expDaily: 2500, expMedPremium: 0, expMedOop: 0, hasMedicarePostExp: false },
+      sources: [
+        { id: 'op-401k', name: '401k', balance: 400000, priority: 1, monthly: 'N', taxType: 'Income', annualPayment: 0, startAge: 55, owner: 'primary', accountType: '401k' },
+        { id: 'op-cash', name: 'Cash', balance: 100000, priority: 2, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 50, owner: 'primary', accountType: 'cash' },
+        { id: 'op-roth', name: 'Roth', balance: 100000, priority: 3, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 60, owner: 'primary', accountType: 'roth' },
+      ],
+      majorExpenses: [
+        {
+          id: 'op-exp',
+          name: 'Over-allocated Expense',
+          age: 61,
+          amount: 50000,
+          inflationAdjusted: false,
+          fundingSources: [
+            { sourceId: 'op-cash', percentage: 60 },
+            { sourceId: 'op-roth', percentage: 60 },
+          ],
+        },
+      ],
+      projectionYears: 4,
+    };
+    const overSim = runSimulation(overPctCfg, 'baseline');
+    const opYr = overSim.years.find(y => Math.floor(y.age) === 61)!;
+    assertApprox(opYr.withdrawalsBySource['op-cash'], 25000, 0.5, 'Over-100% split scales 60/60 to exact 50% ($25k) Cash');
+    assertApprox(opYr.withdrawalsBySource['op-roth'], 25000, 0.5, 'Over-100% split scales 60/60 to exact 50% ($25k) Roth');
+
+    // Insufficient balance + partial allocation fallback (< 100%)
+    const shortfallCfg: PlannerConfig = {
+      ...overPctCfg,
+      sources: [
+        { id: 'op-401k', name: '401k', balance: 400000, priority: 1, monthly: 'N', taxType: 'Income', annualPayment: 0, startAge: 55, owner: 'primary', accountType: '401k' },
+        { id: 'op-cash', name: 'Small Cash', balance: 10000, priority: 2, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 50, owner: 'primary', accountType: 'cash' },
+      ],
+      majorExpenses: [
+        {
+          id: 'sf-exp',
+          name: 'Shortfall Expense',
+          age: 61,
+          amount: 50000,
+          inflationAdjusted: false,
+          fundingSources: [{ sourceId: 'op-cash', percentage: 100 }],
+        },
+      ],
+    };
+    const sfSim = runSimulation(shortfallCfg, 'baseline');
+    assertSimulationInvariants(shortfallCfg, 'baseline', sfSim, 'custom-major-shortfall');
+    const sfYr = sfSim.years.find(y => Math.floor(y.age) === 61)!;
+    assertApprox(sfYr.withdrawalsBySource['op-cash'], 10000, 0.5, 'Shortfall drains full $10k from designated Cash');
+    assert(sfYr.withdrawalsBySource['op-401k'] >= 70000, 'Shortfall ($40k) + living ($30k) falls back to Priority 1 401k');
+
+    // ACA MAGI interaction: 100% Cash preserves ACA subsidy vs 100% 401k increases MAGI
+    const acaBaseMaj: PlannerConfig = {
+      ...overPctCfg,
+      expenses: { ...overPctCfg.expenses, expDaily: 4000, expMedPremium: 1000, expMedOop: 0 },
+      acaOptimization: {
+        enabled: true,
+        preset: 'fpl400',
+        householdSize: 1,
+        customMagilimit: 62600,
+        targetMagilimit: 62600,
+        unsubsidizedAnnualPremium: 12000,
+        endAge: 65,
+        prioritizeCashBeforeRoth: true,
+        adjustMedicalExpensesWithSubsidy: true,
+        creditAccountId: 'op-cash',
+      },
+      majorExpenses: [
+        {
+          id: 'aca-maj',
+          name: 'Pre-Medicare Roof',
+          age: 61,
+          amount: 45000,
+          inflationAdjusted: false,
+          fundingSources: [{ sourceId: 'op-cash', percentage: 100 }],
+        },
+      ],
+    };
+    const acaCashMajSim = runSimulation(acaBaseMaj, 'baseline');
+    const aca401kMajSim = runSimulation(
+      {
+        ...acaBaseMaj,
+        majorExpenses: [
+          {
+            ...acaBaseMaj.majorExpenses![0],
+            fundingSources: [{ sourceId: 'op-401k', percentage: 100 }],
+          },
+        ],
+      },
+      'baseline'
+    );
+    const acaCashYr = acaCashMajSim.years.find(y => Math.floor(y.age) === 61)!;
+    const aca401kYr = aca401kMajSim.years.find(y => Math.floor(y.age) === 61)!;
+    assert(
+      acaCashYr.acaQualified === true && (acaCashYr.acaSubsidySavings ?? 0) > 0,
+      'Designating 100% Cash for pre-Medicare major expense preserves ACA qualification & subsidy'
+    );
+    assert(
+      (aca401kYr.acaMagi ?? 0) <= (aca401kYr.acaTargetLimit ?? 62600) + 1,
+      'Designating 401k for major expense counts toward ACA unavoidableAgi so remaining living draw stays under cap'
+    );
+
+    // Config normalizer round-trip preserves fundingSources and strips invalid entries
+    const normMaj = normalizeConfig({
+      ...overPctCfg,
+      majorExpenses: [
+        {
+          id: 'n1',
+          name: 'Normalized Split',
+          age: 64,
+          amount: 40000,
+          inflationAdjusted: true,
+          fundingSources: [
+            { sourceId: 'op-cash', percentage: 30 },
+            { sourceId: 'op-cash', percentage: 20 }, // duplicate -> merges to 50
+            { sourceId: 'op-roth', percentage: 50 },
+            { sourceId: '', percentage: 10 }, // invalid -> stripped
+            { sourceId: 'bad-neg', percentage: -5 }, // invalid -> stripped
+          ],
+        },
+      ],
+    });
+    const normSplits = normMaj.majorExpenses?.[0]?.fundingSources || [];
+    assert(
+      normSplits.length === 2 &&
+        normSplits.find(a => a.sourceId === 'op-cash')?.percentage === 50 &&
+        normSplits.find(a => a.sourceId === 'op-roth')?.percentage === 50,
+      'normalizeConfig merges duplicates, preserves valid fundingSources, and strips invalid entries'
+    );
+  }
+
   console.log(`  [PASS] All targeted bug-fix regression assertions passed.`);
 }
 

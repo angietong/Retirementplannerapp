@@ -82,13 +82,32 @@ export function normalizeConfig(parsed: unknown): PlannerConfig {
     majorExpenses: Array.isArray(safeRoot.majorExpenses)
       ? safeRoot.majorExpenses.map((item: unknown, idx: number) => {
           const safeItem = stripUnsafeKeys<Record<string, any>>(item);
+          let fundingSources: { sourceId: string; percentage: number }[] | undefined;
+          if (Array.isArray(safeItem.fundingSources) && safeItem.fundingSources.length > 0) {
+            const mergedBySource = new Map<string, number>();
+            for (const rawAlloc of safeItem.fundingSources) {
+              const safeAlloc = stripUnsafeKeys<Record<string, any>>(rawAlloc);
+              const sourceId = typeof safeAlloc.sourceId === 'string' ? safeAlloc.sourceId.trim() : '';
+              const rawPct = Number(safeAlloc.percentage);
+              if (!sourceId || !Number.isFinite(rawPct) || rawPct < 0) continue;
+              const clampedPct = Math.min(100, Math.max(0, rawPct));
+              mergedBySource.set(sourceId, Math.min(100, (mergedBySource.get(sourceId) || 0) + clampedPct));
+            }
+            if (mergedBySource.size > 0) {
+              fundingSources = Array.from(mergedBySource.entries()).map(([sourceId, percentage]) => ({
+                sourceId,
+                percentage,
+              }));
+            }
+          }
           return {
             id: typeof safeItem.id === 'string' && safeItem.id ? safeItem.id : `major-${idx + 1}`,
             name: typeof safeItem.name === 'string' ? safeItem.name : 'Major Expense',
             age: Number.isFinite(Number(safeItem.age)) ? Number(safeItem.age) : 65,
-            amount: Number.isFinite(Number(safeItem.amount)) ? Number(safeItem.amount) : 0,
+            amount: Number.isFinite(Number(safeItem.amount)) ? Math.max(0, Number(safeItem.amount)) : 0,
             inflationAdjusted: Boolean(safeItem.inflationAdjusted),
             notes: typeof safeItem.notes === 'string' ? safeItem.notes : '',
+            ...(fundingSources ? { fundingSources } : {}),
           };
         })
       : DEFAULT_CONFIG.majorExpenses,

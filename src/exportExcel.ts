@@ -103,16 +103,29 @@ export function exportToExcel(
     ['Post-Medicare Medical OOP ($/mo)', config.expenses.expMedOopPost ?? 180],
     [],
     ['Scheduled Major Annual Expenses (Up to 10 by Specified Age)'],
-    ['Expense Name', 'Target Age', 'Amount ($)', 'Inflation Adjusted', 'Notes'],
+    ['Expense Name', 'Target Age', 'Amount ($)', 'Inflation Adjusted', 'Funding Sources', 'Notes'],
     ...(config.majorExpenses && config.majorExpenses.length > 0
-      ? config.majorExpenses.map(m => [
-          m.name,
-          m.age,
-          m.amount,
-          m.inflationAdjusted !== false ? 'YES' : 'NO',
-          m.notes || ''
-        ])
-      : [['(None configured)', '', '', '', '']]),
+      ? config.majorExpenses.map(m => {
+          const fundingLabel =
+            m.fundingSources && m.fundingSources.length > 0
+              ? m.fundingSources
+                  .filter(a => a.percentage > 0)
+                  .map(a => {
+                    const src = config.sources.find(s => s.id === a.sourceId);
+                    return `${src ? src.name : a.sourceId} (${a.percentage}%)`;
+                  })
+                  .join(', ') || 'Default withdrawal order'
+              : 'Default withdrawal order';
+          return [
+            m.name,
+            m.age,
+            m.amount,
+            m.inflationAdjusted !== false ? 'YES' : 'NO',
+            fundingLabel,
+            m.notes || '',
+          ];
+        })
+      : [['(None configured)', '', '', '', '', '']]),
     [],
     ['Systematic Roth Conversion Strategy'],
     ['Roth Conversion Active?', config.rothConversion?.enabled ?? false],

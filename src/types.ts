@@ -93,6 +93,11 @@ export interface MonthlyExpenses {
   expMedOopPost?: number;
 }
 
+export interface MajorExpenseFundingAllocation {
+  sourceId: string;
+  percentage: number; // 0 to 100
+}
+
 export interface MajorExpense {
   id: string;
   name: string;
@@ -100,6 +105,7 @@ export interface MajorExpense {
   amount: number;
   inflationAdjusted?: boolean;
   notes?: string;
+  fundingSources?: MajorExpenseFundingAllocation[];
 }
 
 export interface RothConversionConfig {
@@ -170,7 +176,17 @@ export interface YearSimulationResult {
   baseMonthlyLivingExpense?: number;
   medicalExpenses?: number;
   majorExpenses?: number;
-  majorExpensesList?: { name: string; amount: number }[];
+  majorExpensesList?: {
+    name: string;
+    amount: number;
+    fundingBreakdown?: {
+      sourceId: string;
+      sourceName: string;
+      amount: number;
+      pct: number;
+    }[];
+  }[];
+  majorExpenseWithdrawalsBySource?: Record<string, number>;
   isMedicareActive?: boolean;
   guarTotal: number;
   guarTaxable: number;
