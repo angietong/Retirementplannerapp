@@ -116,21 +116,49 @@ export function normalizeConfig(parsed: unknown): PlannerConfig {
       Array.isArray(safeRoot.sources) && safeRoot.sources.length > 0
         ? safeRoot.sources.map((s: unknown, idx: number) => {
             const safeSource = stripUnsafeKeys<Record<string, any>>(s);
-            const defaultSource = DEFAULT_CONFIG.sources[idx] || DEFAULT_CONFIG.sources[0];
+            const validAccountTypes = new Set(['401k', 'ira', 'roth', 'brokerage', 'cash', 'other']);
+            const validTaxTypes = new Set(['Income', 'Capital Gain', 'N/a']);
+            const validOwners = new Set(['primary', 'spouse', 'joint']);
+            const monthly: 'Y' | 'N' = safeSource.monthly === 'Y' ? 'Y' : 'N';
+            const balance =
+              typeof safeSource.balance === 'number' && Number.isFinite(safeSource.balance)
+                ? Math.max(0, safeSource.balance)
+                : 0;
+            const priority =
+              typeof safeSource.priority === 'number' && Number.isFinite(safeSource.priority)
+                ? safeSource.priority
+                : idx + 1;
+            const annualPayment =
+              typeof safeSource.annualPayment === 'number' && Number.isFinite(safeSource.annualPayment)
+                ? Math.max(0, safeSource.annualPayment)
+                : 0;
+            const startAge =
+              typeof safeSource.startAge === 'number' && Number.isFinite(safeSource.startAge)
+                ? safeSource.startAge
+                : 0;
+            const accountType =
+              typeof safeSource.accountType === 'string' && validAccountTypes.has(safeSource.accountType)
+                ? (safeSource.accountType as '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'other')
+                : undefined;
+
             return {
-              ...defaultSource,
-              ...safeSource,
               id: typeof safeSource.id === 'string' && safeSource.id ? safeSource.id : `src-${idx + 1}`,
-              balance:
-                typeof safeSource.balance === 'number' && Number.isFinite(safeSource.balance)
-                  ? safeSource.balance
-                  : defaultSource.balance,
-              priority:
-                typeof safeSource.priority === 'number' && Number.isFinite(safeSource.priority)
-                  ? safeSource.priority
-                  : defaultSource.priority,
-              taxType: safeSource.taxType || defaultSource.taxType,
-              monthly: safeSource.monthly === 'Y' || safeSource.monthly === 'N' ? safeSource.monthly : defaultSource.monthly,
+              name: typeof safeSource.name === 'string' && safeSource.name.trim() ? safeSource.name : `Account ${idx + 1}`,
+              balance,
+              priority,
+              monthly,
+              taxType:
+                typeof safeSource.taxType === 'string' && validTaxTypes.has(safeSource.taxType)
+                  ? (safeSource.taxType as 'Income' | 'Capital Gain' | 'N/a')
+                  : 'Income',
+              annualPayment,
+              startAge,
+              notes: typeof safeSource.notes === 'string' ? safeSource.notes : '',
+              owner:
+                typeof safeSource.owner === 'string' && validOwners.has(safeSource.owner)
+                  ? (safeSource.owner as 'primary' | 'spouse' | 'joint')
+                  : 'primary',
+              ...(accountType ? { accountType } : {}),
             };
           })
         : DEFAULT_CONFIG.sources,

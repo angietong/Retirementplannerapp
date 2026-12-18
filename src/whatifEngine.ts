@@ -1,5 +1,12 @@
 import { PlannerConfig, YearSimulationResult, PlanSummary, StressPreset, AcaOptimizationConfig, PhaseExpenseMap } from './types';
-import { runSimulation, buildDefaultPhaseExpenses, ALL_PHASE_KEYS } from './engine';
+import {
+  runSimulation,
+  buildDefaultPhaseExpenses,
+  ALL_PHASE_KEYS,
+  isSourceCash,
+  isSourceRoth,
+  isTaxDeferredSource,
+} from './engine';
 
 export interface WhatIfScenarioResult {
   id: 'baseline' | 'minTax' | 'minRmd' | 'acaSubsidy' | 'maxSpending' | 'maxEstate';
@@ -34,42 +41,42 @@ export function runWhatIfComparisons(
   const convEndAge = Math.max(convStartAge, rmdAge - 1);
   const isMfj = Boolean(config.scenario.hasSpouse);
 
-  // Helper: Create tax-efficient withdrawal sequence (Cash -> Brokerage -> Pre-tax -> Roth)
+  // Helper: Create tax-efficient withdrawal sequence (Cash/Tax-Free Other -> Brokerage -> Pre-tax -> Roth)
   const createTaxEfficientSources = () =>
     config.sources.map(s => {
+      if (s.monthly === 'Y') return s;
       let newPriority = s.priority;
-      const type = s.accountType;
-      const name = s.name.toLowerCase();
-      if (type === 'cash' || name.includes('cash') || name.includes('savings') || name.includes('checking')) newPriority = 1;
-      else if (type === 'brokerage' || name.includes('brokerage') || name.includes('taxable')) newPriority = 2;
-      else if (type === '401k' || type === 'ira' || name.includes('401k') || name.includes('ira') || name.includes('traditional')) newPriority = 3;
-      else if (type === 'roth' || name.includes('roth')) newPriority = 4;
+      if (isSourceRoth(s)) newPriority = 4;
+      else if (isSourceCash(s)) newPriority = 1;
+      else if (s.accountType === 'brokerage' || s.taxType === 'Capital Gain') newPriority = 2;
+      else if (isTaxDeferredSource(s) || s.taxType === 'Income') newPriority = 3;
+      else if (s.taxType === 'N/a') newPriority = 1;
       return { ...s, priority: newPriority };
     });
 
   // Helper: Create pre-tax prioritized sequence (Pre-tax first to drain RMD balances -> Cash -> Brokerage -> Roth)
   const createPreTaxFirstSources = () =>
     config.sources.map(s => {
+      if (s.monthly === 'Y') return s;
       let newPriority = s.priority;
-      const type = s.accountType;
-      const name = s.name.toLowerCase();
-      if (type === '401k' || type === 'ira' || name.includes('401k') || name.includes('ira') || name.includes('traditional')) newPriority = 1;
-      else if (type === 'cash' || name.includes('cash') || name.includes('savings')) newPriority = 2;
-      else if (type === 'brokerage' || name.includes('brokerage')) newPriority = 3;
-      else if (type === 'roth' || name.includes('roth')) newPriority = 4;
+      if (isSourceRoth(s)) newPriority = 4;
+      else if (isTaxDeferredSource(s) || s.taxType === 'Income') newPriority = 1;
+      else if (isSourceCash(s)) newPriority = 2;
+      else if (s.accountType === 'brokerage' || s.taxType === 'Capital Gain') newPriority = 3;
+      else if (s.taxType === 'N/a') newPriority = 2;
       return { ...s, priority: newPriority };
     });
 
   // Helper: Create legacy-maximizing sequence (Cash -> Brokerage -> Pre-tax -> Roth untouched at priority 99)
   const createEstateSources = () =>
     config.sources.map(s => {
+      if (s.monthly === 'Y') return s;
       let newPriority = s.priority;
-      const type = s.accountType;
-      const name = s.name.toLowerCase();
-      if (type === 'cash' || name.includes('cash') || name.includes('savings')) newPriority = 1;
-      else if (type === 'brokerage' || name.includes('brokerage')) newPriority = 2;
-      else if (type === '401k' || type === 'ira' || name.includes('401k') || name.includes('ira')) newPriority = 3;
-      else if (type === 'roth' || name.includes('roth')) newPriority = 99;
+      if (isSourceRoth(s)) newPriority = 99;
+      else if (isSourceCash(s)) newPriority = 1;
+      else if (s.accountType === 'brokerage' || s.taxType === 'Capital Gain') newPriority = 2;
+      else if (isTaxDeferredSource(s) || s.taxType === 'Income') newPriority = 3;
+      else if (s.taxType === 'N/a') newPriority = 1;
       return { ...s, priority: newPriority };
     });
 
@@ -100,7 +107,11 @@ export function runWhatIfComparisons(
     },
   };
   const noConvSim = runSimulation(noConvConfig, stressPreset);
-  if (noConvSim.summary.totalTaxesPaid <= bestTaxSim.summary.totalTaxesPaid) {
+  const noConvSolvent =
+    noConvSim.summary.fundsRunOutYear === null ||
+    (baselineSim.summary.fundsRunOutYear !== null &&
+      noConvSim.summary.fundsRunOutYear >= baselineSim.summary.fundsRunOutYear);
+  if (noConvSolvent && noConvSim.summary.totalTaxesPaid <= bestTaxSim.summary.totalTaxesPaid) {
     bestTaxSim = noConvSim;
     bestTaxConfig = noConvConfig;
     bestTaxDescription = 'Sequences withdrawals tax-efficiently (Cash first, Brokerage second, Pre-Tax third, Roth preserved) to minimize taxable distributions.';

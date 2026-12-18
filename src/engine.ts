@@ -138,6 +138,7 @@ export function isSourceNonAgi(s: { taxType: string; accountType?: string; name:
 export function isSourceCash(s: { taxType: string; accountType?: string; name: string }): boolean {
   const type = s.accountType;
   if (type === 'cash') return true;
+  if (type) return false;
   const lower = s.name.toLowerCase();
   return lower.includes('cash') || lower.includes('savings') || lower.includes('checking') || lower.includes('money market');
 }
@@ -145,6 +146,7 @@ export function isSourceCash(s: { taxType: string; accountType?: string; name: s
 export function isSourceRoth(s: { taxType: string; accountType?: string; name: string }): boolean {
   const type = s.accountType;
   if (type === 'roth') return true;
+  if (type) return false;
   const lower = s.name.toLowerCase();
   return lower.includes('roth');
 }
@@ -655,14 +657,15 @@ export function runSimulation(
     const guaranteedBySource: Record<string, number> = {};
     let guarTotal = 0;
     let guarTaxable = 0;
+    let guarCapGain = 0;
     let guarSsTotal = 0;
     let guarNonSsTaxable = 0;
 
     processedSources.forEach(s => {
       if (s.isMonthly) {
         let isAccessible = false;
-        if (s.owner === 'spouse' && hasSpouse && spouseAge !== undefined) {
-          isAccessible = spouseAge >= s.reqAge;
+        if (s.owner === 'spouse') {
+          isAccessible = Boolean(hasSpouse && spouseAge !== undefined && spouseAge >= s.reqAge);
         } else if (s.owner === 'joint' && hasSpouse && spouseAge !== undefined) {
           isAccessible = Math.max(age, spouseAge) >= s.reqAge;
         } else {
@@ -680,6 +683,8 @@ export function runSimulation(
             } else {
               guarNonSsTaxable += payment;
             }
+          } else if (s.taxType === 'Capital Gain') {
+            guarCapGain += payment;
           }
         } else {
           guaranteedBySource[s.id] = 0;
@@ -690,6 +695,7 @@ export function runSimulation(
     });
 
     const taxOther = guarTaxable + totalSalary;
+    const guarTaxableCapGains = guarCapGain * rates.capgainPct;
 
     // Begin balance per source
     const beginBalanceBySource: Record<string, number> = {};
@@ -716,6 +722,9 @@ export function runSimulation(
 
     processedSources.forEach(s => {
       if (!s.isMonthly && s.isTaxDef) {
+        if (s.owner === 'spouse' && (!hasSpouse || spouseAge === undefined)) {
+          return;
+        }
         let ownerAge = age;
         if (s.owner === 'spouse' && hasSpouse && spouseAge !== undefined) {
           ownerAge = spouseAge;
@@ -750,8 +759,11 @@ export function runSimulation(
     }
 
     // Exact after-tax net cash needed from depleting portfolio to cover living expenses
-    // (after accounting for salary, guaranteed income, and ordinary tax on those inflows)
-    const netCashNeeded = Math.max(0, yrExpenses + incRate * taxOther - (guarTotal + totalSalary));
+    // (after accounting for salary, guaranteed income, and taxes on those inflows)
+    const netCashNeeded = Math.max(
+      0,
+      yrExpenses + incRate * taxOther + cgEffRate * guarCapGain - (guarTotal + totalSalary)
+    );
     const rmdNetCash = rmdTotal * (1 - incRate);
 
     let remNetNeeded = Math.max(0, netCashNeeded - rmdNetCash);
@@ -858,7 +870,7 @@ export function runSimulation(
 
         if (remCashNeeded > 0.01) {
           if (acaEnabled && isAcaApplicable) {
-            const unavoidableAgi = totalSalary + guarNonSsTaxable + guarSsTotal + rmdTotal;
+            const unavoidableAgi = totalSalary + guarNonSsTaxable + guarSsTotal + guarTaxableCapGains + rmdTotal;
             const remainingAgiHeadroom = Math.max(0, acaTargetLimitForYear - unavoidableAgi);
 
             const availableNonAgiBal = depletingAccessible
@@ -984,7 +996,11 @@ export function runSimulation(
             // 3. Brokerage / Capital gains accounts
             if (remCashNeeded > 0.01) {
               const brokerageSources = depletingAccessible.filter(
-                item => !item.isTaxDeferred && !isSourceNonAgi(item.source) && getAvailBal(item.source.id, item.beginBal) > 0
+                item =>
+                  !item.isTaxDeferred &&
+                  !isSourceNonAgi(item.source) &&
+                  (item.source.taxType === 'Capital Gain' || item.source.accountType === 'brokerage') &&
+                  getAvailBal(item.source.id, item.beginBal) > 0
               );
               brokerageSources.forEach(item => {
                 if (remCashNeeded <= 0.01) return;
@@ -1133,7 +1149,7 @@ export function runSimulation(
         const iterTaxRes = calculateProgressiveAnnualTaxes({
           ordinaryExclSS: totalSalary + guarNonSsTaxable + iterOrdWd,
           ssBenefits: guarSsTotal,
-          capitalGains: iterCgWd * rates.capgainPct,
+          capitalGains: guarTaxableCapGains + iterCgWd * rates.capgainPct,
           filingStatus,
           primaryAge: age,
           spouseAge,
@@ -1158,7 +1174,7 @@ export function runSimulation(
         // Cap AGI-generating draws to maintain ACA subsidy qualification,
         // bridging remaining net cash needs using Non-AGI accounts (Cash & Roth).
         // -------------------------------------------------------------
-        const unavoidableAgi = totalSalary + guarTaxable + rmdTotal;
+        const unavoidableAgi = totalSalary + guarTaxable + guarTaxableCapGains + rmdTotal;
         const preTaxGrossForRemNet = remNetNeeded / (1 - incRate);
         const totalIncomeWithWd = unavoidableAgi + preTaxGrossForRemNet;
         const remainingAgiHeadroom = Math.max(0, acaTargetLimitForYear - unavoidableAgi);
@@ -1295,7 +1311,11 @@ export function runSimulation(
         // 3. Fill from Brokerage / Capital gains accounts if still needed (grossed up for cap gains tax)
         if (remNetNeeded > 0.01) {
           const brokerageSources = depletingAccessible.filter(
-            item => !item.isTaxDeferred && !isSourceNonAgi(item.source) && getAvailBal(item.source.id, item.beginBal) > 0
+            item =>
+              !item.isTaxDeferred &&
+              !isSourceNonAgi(item.source) &&
+              (item.source.taxType === 'Capital Gain' || item.source.accountType === 'brokerage') &&
+              getAvailBal(item.source.id, item.beginBal) > 0
           );
           brokerageSources.forEach(item => {
             if (remNetNeeded <= 0.01) return;
@@ -1440,10 +1460,16 @@ export function runSimulation(
       }
     }
 
+    const activeSourcesForHousehold = hasSpouse
+      ? sources
+      : sources.filter(s => s.owner !== 'spouse');
+
     // Safe destination for taxable RMD surplus reinvestment (Brokerage or Cash ONLY — never Roth IRA or Pre-Tax)
     const reinvestAcct =
-      sources.find(s => s.monthly === 'N' && (s.taxType === 'Capital Gain' || s.accountType === 'brokerage')) ||
-      sources.find(s => s.monthly === 'N' && isSourceCash(s)) ||
+      activeSourcesForHousehold.find(
+        s => s.monthly === 'N' && (s.taxType === 'Capital Gain' || s.accountType === 'brokerage')
+      ) ||
+      activeSourcesForHousehold.find(s => s.monthly === 'N' && isSourceCash(s)) ||
       null;
 
     if (!reinvestAcct) {
@@ -1452,7 +1478,7 @@ export function runSimulation(
 
     // Actual pre-tax balance remaining after living/RMD withdrawals, immediately prior to Roth conversion
     const preTaxBalanceBeforeConv = processedSources
-      .filter(s => !s.isMonthly && s.isTaxDef)
+      .filter(s => !s.isMonthly && s.isTaxDef && (hasSpouse || s.owner !== 'spouse'))
       .reduce((sum, s) => sum + getAvailBal(s.id, beginBalanceBySource[s.id] || 0), 0);
 
     // Systematic Roth Conversion logic (if enabled)
@@ -1476,7 +1502,7 @@ export function runSimulation(
         }
       });
 
-      const baseTaxableIncome = totalSalary + guarTaxable + currentTaxableLivingWd;
+      const baseTaxableIncome = totalSalary + guarTaxable + guarTaxableCapGains + currentTaxableLivingWd;
       const bracketRoom = Math.max(0, rothConfig.bracketRoomMaxIncome - baseTaxableIncome);
       const annualCap = rothConfig.annualCap > 0 ? rothConfig.annualCap : Infinity;
 
@@ -1524,7 +1550,7 @@ export function runSimulation(
       }
 
       let livingOrdWdForConv = 0;
-      let livingCgForConv = 0;
+      let livingCgForConv = guarTaxableCapGains;
       processedSources.forEach(s => {
         if (s.isMonthly) return;
         const wd = withdrawalsBySource[s.id] || 0;
@@ -1639,8 +1665,8 @@ export function runSimulation(
     }
 
     // Find owner-matched destination Roth accounts
-    const allRothCandidates = sources.filter(s => s.monthly === 'N' && isSourceRoth(s));
-    const fallbackTaxFreeCandidates = sources.filter(
+    const allRothCandidates = activeSourcesForHousehold.filter(s => s.monthly === 'N' && isSourceRoth(s));
+    const fallbackTaxFreeCandidates = activeSourcesForHousehold.filter(
       s => s.monthly === 'N' && s.taxType === 'N/a' && !isSourceCash(s)
     );
     const rothPool =
@@ -1648,10 +1674,10 @@ export function runSimulation(
         ? allRothCandidates
         : fallbackTaxFreeCandidates.length > 0
         ? fallbackTaxFreeCandidates
-        : sources.filter(s => s.monthly === 'N' && s.taxType === 'N/a');
+        : activeSourcesForHousehold.filter(s => s.monthly === 'N' && s.taxType === 'N/a');
 
     const explicitTargetRoth = rothConfig?.targetRothAccountId
-      ? sources.find(s => s.id === rothConfig.targetRothAccountId)
+      ? activeSourcesForHousehold.find(s => s.id === rothConfig.targetRothAccountId)
       : undefined;
 
     const primaryRothAcct =
@@ -1698,7 +1724,8 @@ export function runSimulation(
           return s.isTaxDef || s.taxType === 'Income' ? sum + wd : sum;
         }, 0) +
         rothConvertedAmount;
-      const baseCgBeforeOutsideTax =
+      let runningCgBeforeOutsideTax =
+        guarTaxableCapGains +
         processedSources.reduce((sum, s) => {
           if (s.isMonthly) return sum;
           const wd = withdrawalsBySource[s.id] || 0;
@@ -1722,7 +1749,7 @@ export function runSimulation(
           const baseTax = calculateProgressiveAnnualTaxes({
             ordinaryExclSS: baseOrdAfterConv,
             ssBenefits: guarSsTotal,
-            capitalGains: baseCgBeforeOutsideTax,
+            capitalGains: runningCgBeforeOutsideTax,
             filingStatus,
             primaryAge: age,
             spouseAge,
@@ -1737,7 +1764,7 @@ export function runSimulation(
             const newTax = calculateProgressiveAnnualTaxes({
               ordinaryExclSS: baseOrdAfterConv,
               ssBenefits: guarSsTotal,
-              capitalGains: baseCgBeforeOutsideTax + estDraw * rates.capgainPct,
+              capitalGains: runningCgBeforeOutsideTax + estDraw * rates.capgainPct,
               filingStatus,
               primaryAge: age,
               spouseAge,
@@ -1758,7 +1785,7 @@ export function runSimulation(
             calculateProgressiveAnnualTaxes({
               ordinaryExclSS: baseOrdAfterConv,
               ssBenefits: guarSsTotal,
-              capitalGains: baseCgBeforeOutsideTax + estDraw * rates.capgainPct,
+              capitalGains: runningCgBeforeOutsideTax + estDraw * rates.capgainPct,
               filingStatus,
               primaryAge: age,
               spouseAge,
@@ -1779,6 +1806,9 @@ export function runSimulation(
           taxPaidOutsideBySource[acct.source.id] = (taxPaidOutsideBySource[acct.source.id] || 0) + drawGross;
           taxRemaining = Math.max(0, taxRemaining - netTaxCovered);
           rothTaxPaidOutside += netTaxCovered;
+          if (isBrok && rates.capgainPct > 0) {
+            runningCgBeforeOutsideTax += drawGross * rates.capgainPct;
+          }
         }
       }
     }
@@ -1837,8 +1867,8 @@ export function runSimulation(
 
     // Account-specific precise tax calculation
     const taxableOrdinaryIncome = taxOther + ordinaryLivingWd;
-    const taxableCapGains = capGainLivingWd * rates.capgainPct;
-    const taxTarget = ordinaryLivingWd + taxableCapGains;
+    const taxableCapGains = guarTaxableCapGains + capGainLivingWd * rates.capgainPct;
+    const taxTarget = ordinaryLivingWd + capGainLivingWd * rates.capgainPct;
     const nonTaxTarget = taxFreeLivingWd + (capGainLivingWd * (1 - rates.capgainPct));
 
     let fedTax = 0;
@@ -1911,7 +1941,7 @@ export function runSimulation(
 
     // Only credit ACA subsidy savings into an account when ACA optimization is enabled
     const acaDestAcct = (acaEnabled && isAcaApplicable && acaQualified && acaSubsidySavings > 0)
-      ? resolveAcaCreditAccount(sources, acaConfig)
+      ? resolveAcaCreditAccount(activeSourcesForHousehold, acaConfig)
       : null;
     const acaCreditedAmount = acaDestAcct ? acaSubsidySavings : 0;
 
@@ -2176,7 +2206,7 @@ export function compareRothConversion(
 
       // Roth balance sum
       const rothBal = config.sources
-        .filter(s => s.monthly === 'N' && (s.accountType === 'roth' || s.name.toLowerCase().includes('roth') || (s.taxType === 'N/a' && !isSourceCash(s))))
+        .filter(s => s.monthly === 'N' && (isSourceRoth(s) || (!s.accountType && s.taxType === 'N/a' && !isSourceCash(s))))
         .reduce((sum, s) => sum + (y.endBalanceBySource[s.id] || 0), 0);
 
       const baseTaxable = y.salary + y.guarTaxable + (y.taxTarget || 0);

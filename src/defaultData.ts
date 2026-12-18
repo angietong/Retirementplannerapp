@@ -235,6 +235,7 @@ export const DEFAULT_CONFIG: PlannerConfig = {
       startAge: 62,
       notes: 'guaranteed; does not deplete',
       owner: 'primary',
+      accountType: 'other',
     },
     {
       id: 'src-7',
@@ -247,6 +248,7 @@ export const DEFAULT_CONFIG: PlannerConfig = {
       startAge: 67,
       notes: 'guaranteed starting at age 67',
       owner: 'primary',
+      accountType: 'other',
     },
     {
       id: 'src-8',
@@ -259,6 +261,7 @@ export const DEFAULT_CONFIG: PlannerConfig = {
       startAge: 67,
       notes: "guaranteed starting at Jane's age 67",
       owner: 'spouse',
+      accountType: 'other',
     },
     {
       id: 'src-9',
@@ -271,6 +274,7 @@ export const DEFAULT_CONFIG: PlannerConfig = {
       startAge: 60,
       notes: 'tax-free withdrawals',
       owner: 'primary',
+      accountType: 'roth',
     },
     {
       id: 'src-10',
@@ -283,6 +287,20 @@ export const DEFAULT_CONFIG: PlannerConfig = {
       startAge: 60,
       notes: 'tax-free withdrawals',
       owner: 'spouse',
+      accountType: 'roth',
+    },
+    {
+      id: 'src-11',
+      name: 'Joint HSA / Health Reserve',
+      balance: 40000,
+      priority: 11,
+      monthly: 'N',
+      taxType: 'N/a',
+      annualPayment: 0,
+      startAge: 55,
+      notes: 'tax-free medical reserve (Other Asset)',
+      owner: 'joint',
+      accountType: 'other',
     },
   ],
   projectionYears: 40,

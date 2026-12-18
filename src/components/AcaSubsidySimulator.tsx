@@ -18,7 +18,7 @@ import {
   AcaOptimizationConfig,
   AcaFplPreset,
 } from '../types';
-import { compareAcaOptimization, isSourceCash, isSourceRoth, resolveAcaCreditAccount } from '../engine';
+import { compareAcaOptimization, isSourceCash, isSourceRoth, isTaxDeferredSource, resolveAcaCreditAccount } from '../engine';
 import { ACA_FPL_BASE, getAcaFplLimit } from '../defaultData';
 import { formatCurrency, formatCurrencyCompact } from '../utils/formatters';
 import { NumericInput } from './NumericInput';
@@ -139,7 +139,7 @@ export const AcaSubsidySimulator: React.FC<AcaSubsidySimulatorProps> = ({
         const baseTd = Object.entries(baseY.withdrawalsBySource || {})
           .filter(([id]) => {
             const src = config.sources.find(x => x.id === id);
-            return src && src.monthly === 'N' && (src.accountType === '401k' || src.accountType === 'ira' || (!src.accountType && src.taxType === 'Income'));
+            return Boolean(src && src.monthly === 'N' && isTaxDeferredSource(src));
           })
           .reduce((acc, [, v]) => acc + v, 0);
         const diff = Math.max(0, baseTd - s.preTaxWd);

@@ -45,6 +45,13 @@ import { RothConversionSimulator } from '../src/components/RothConversionSimulat
 import { AcaSubsidySimulator } from '../src/components/AcaSubsidySimulator';
 import { WhatIfComparisonView } from '../src/components/WhatIfComparisonView';
 import { VaultManagerModal } from '../src/components/VaultManagerModal';
+import {
+  ALL_ACCOUNT_TYPES_COUPLE,
+  EARLY_FIRE_COUPLE,
+  SINGLE_HIGH_NET_WORTH_RMD,
+  STRESSED_DEPLETION_SCENARIO,
+  MINIMAL_EDGE_CASES,
+} from './testScenarios';
 
 console.log('Testing full App and all components across modes, presets, and vault states...');
 
@@ -141,6 +148,26 @@ const configs = [
         },
       },
     },
+  },
+  {
+    name: 'All 20 Account Types x Tax Types x Owners',
+    config: ALL_ACCOUNT_TYPES_COUPLE,
+  },
+  {
+    name: 'Early FIRE Couple (Long ACA + Roth Bridge)',
+    config: EARLY_FIRE_COUPLE,
+  },
+  {
+    name: 'Single HNW with RMDs & Stray Spouse Isolation',
+    config: SINGLE_HIGH_NET_WORTH_RMD,
+  },
+  {
+    name: 'Stressed Depletion Portfolio (All 6 Account Types)',
+    config: STRESSED_DEPLETION_SCENARIO,
+  },
+  {
+    name: 'Minimal Zero-Rate Edge Cases',
+    config: MINIMAL_EDGE_CASES,
   },
 ];
 
