@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { AlertTriangle, ArrowRight, ShieldCheck, Lock, ExternalLink } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ShieldCheck, Lock, ExternalLink, RefreshCw } from 'lucide-react';
 import { DEFAULT_CONFIG, STRESS_PRESETS } from './defaultData';
 import { PlannerConfig, DollarDisplayMode, StressPreset, SavedScenario } from './types';
 import { runSimulation, getPhaseDefinitions } from './engine';
@@ -72,6 +72,7 @@ export function App() {
     type: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
+  const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
   const [externalPendingFile, setExternalPendingFile] = useState<PendingVaultFile | null>(null);
   const quickOpenFileInputRef = useRef<HTMLInputElement>(null);
   const directFsStatus = getDirectFileSystemStatus();
@@ -649,6 +650,19 @@ export function App() {
     showToast,
   ]);
 
+  // Apply newly activated PWA builds immediately on a clean session, or prompt if edits/vault are active
+  useEffect(() => {
+    const onPwaUpdateReady = () => {
+      if (!vaultKeyMaterial && !hasUnsavedChanges) {
+        window.location.reload();
+      } else {
+        setPwaUpdateReady(true);
+      }
+    };
+    window.addEventListener('pwa-update-ready', onPwaUpdateReady);
+    return () => window.removeEventListener('pwa-update-ready', onPwaUpdateReady);
+  }, [vaultKeyMaterial, hasUnsavedChanges]);
+
   // Ctrl/Cmd + S shortcut to save encrypted vault
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -804,6 +818,27 @@ export function App() {
         />
 
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {/* Non-destructive update banner when a newer build activated mid-session */}
+          {pwaUpdateReady && (
+            <div className="mb-5 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start sm:items-center gap-2.5 text-xs text-emerald-950">
+                <RefreshCw className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  <strong className="font-semibold">A newer version of RetirePlan is ready.</strong>{' '}
+                  Save any open changes, then reload to load the latest calculations and fixes.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reload Now</span>
+              </button>
+            </div>
+          )}
+
           {/* Embedded preview notice when a vault is active without direct file overwrite */}
           {directFsStatus === 'iframe' && Boolean(vaultKeyMaterial) && !vaultFileHandle && (
             <div className="mb-5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
