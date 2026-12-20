@@ -150,16 +150,13 @@ export const RatesTab: React.FC<RatesTabProps> = ({
 
   const handleApplyBaselineToAll = () => {
     const base = config.rates.investRate;
+    const allBase = ACCOUNT_TYPE_ORDER.reduce((acc, type) => {
+      acc[type] = base;
+      return acc;
+    }, {} as Record<AccountType, number>);
     applyRatesPatch({
       useAccountTypeReturns: true,
-      accountTypeReturnRates: {
-        '401k': base,
-        ira: base,
-        roth: base,
-        brokerage: base,
-        cash: base,
-        other: base,
-      },
+      accountTypeReturnRates: allBase,
     });
   };
 
@@ -207,7 +204,7 @@ export const RatesTab: React.FC<RatesTabProps> = ({
                 Vary Return Rate by Account Type
               </label>
               <p className="text-xs text-slate-500 mt-0.5">
-                Assign distinct expected annual returns to 401(k), IRA, Roth, Brokerage, Cash, and Other accounts.
+                Assign distinct expected annual returns to 401(k), IRA, Roth, Brokerage, Cash, Annuity, and Other accounts.
               </p>
             </div>
             <label className="relative inline-flex items-center cursor-pointer shrink-0 pt-0.5">

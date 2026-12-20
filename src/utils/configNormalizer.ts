@@ -158,7 +158,7 @@ export function normalizeConfig(parsed: unknown): PlannerConfig {
       Array.isArray(safeRoot.sources) && safeRoot.sources.length > 0
         ? safeRoot.sources.map((s: unknown, idx: number) => {
             const safeSource = stripUnsafeKeys<Record<string, any>>(s);
-            const validAccountTypes = new Set(['401k', 'ira', 'roth', 'brokerage', 'cash', 'other']);
+            const validAccountTypes = new Set<string>(ACCOUNT_TYPE_ORDER);
             const validTaxTypes = new Set(['Income', 'Capital Gain', 'N/a']);
             const validOwners = new Set(['primary', 'spouse', 'joint']);
             const monthly: 'Y' | 'N' = safeSource.monthly === 'Y' ? 'Y' : 'N';
@@ -180,7 +180,7 @@ export function normalizeConfig(parsed: unknown): PlannerConfig {
                 : 0;
             const accountType =
               typeof safeSource.accountType === 'string' && validAccountTypes.has(safeSource.accountType)
-                ? (safeSource.accountType as '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'other')
+                ? (safeSource.accountType as AccountType)
                 : undefined;
 
             return {

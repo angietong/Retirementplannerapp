@@ -17,6 +17,7 @@ import {
   getIrsRmdDivisor,
   resolveAcaCreditAccount,
   getPhaseDefinitions,
+  resolveSourceAccountType,
 } from '../src/engine';
 import { runWhatIfComparisons } from '../src/whatifEngine';
 import { calculateProgressiveAnnualTaxes } from '../src/utils/federalTax';
@@ -293,9 +294,10 @@ console.log('\n[1/6] Verifying Account-Type Coverage in DEFAULT_CONFIG & Test Fi
     );
   }
 
-  // Verify ALL_ACCOUNT_TYPES_SOURCES covers every accountType, every taxType on depleting 'other', every taxType on guaranteed 'other'
+  // Verify ALL_ACCOUNT_TYPES_SOURCES covers all 7 accountTypes (including 'annuity'), every taxType on depleting 'other', every taxType on guaranteed streams
+  const allSevenAccountTypes: AccountType[] = ['401k', 'ira', 'roth', 'brokerage', 'cash', 'annuity', 'other'];
   assert(ALL_ACCOUNT_TYPES_SOURCES.length === 20, 'ALL_ACCOUNT_TYPES_SOURCES has 20 comprehensive accounts (max UI cap)');
-  for (const at of requiredAccountTypes) {
+  for (const at of allSevenAccountTypes) {
     assert(
       ALL_ACCOUNT_TYPES_SOURCES.some(s => s.accountType === at && s.monthly === 'N'),
       `ALL_ACCOUNT_TYPES_SOURCES has depleting accountType='${at}'`
@@ -311,7 +313,7 @@ console.log('\n[1/6] Verifying Account-Type Coverage in DEFAULT_CONFIG & Test Fi
       `ALL_ACCOUNT_TYPES_SOURCES has guaranteed ('Y') stream with taxType='${tt}'`
     );
   }
-  console.log(`  [PASS] All 6 account types, 3 tax types, 3 owners, and depleting/guaranteed modes verified.`);
+  console.log(`  [PASS] All 7 account types (including annuity), 3 tax types, 3 owners, and depleting/guaranteed modes verified.`);
 }
 
 // -----------------------------------------------------------------------------
@@ -326,6 +328,7 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
   const hsaOther = ALL_ACCOUNT_TYPES_SOURCES.find(s => s.id === 'all-other-hsa')!;
   const defCompOther = ALL_ACCOUNT_TYPES_SOURCES.find(s => s.id === 'all-other-defcomp')!;
   const peOther = ALL_ACCOUNT_TYPES_SOURCES.find(s => s.id === 'all-other-pe')!;
+  const annuitySp = ALL_ACCOUNT_TYPES_SOURCES.find(s => s.id === 'all-annuity-sp')!;
 
   assert(!isSourceCash(mmBrokerage), 'Explicit brokerage named "Money Market Brokerage" is NOT classified as cash');
   assert(!isSourceRoth(mmBrokerage), 'Explicit brokerage is NOT classified as Roth');
@@ -346,6 +349,15 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
   assert(!isSourceNonAgi(defCompOther), 'Other Asset with taxType Income is NOT Non-AGI');
   assert(!isTaxDeferredSource(peOther), 'Other Asset with taxType Capital Gain is NOT tax-deferred');
   assert(!isSourceNonAgi(peOther), 'Other Asset with taxType Capital Gain is NOT Non-AGI');
+
+  assert(!isTaxDeferredSource(annuitySp), 'Annuity account is NOT forced into IRS RMD tax-deferred bucket');
+  assert(!isSourceCash(annuitySp) && !isSourceRoth(annuitySp), 'Annuity account is neither Cash nor Roth');
+  assert(!isSourceNonAgi(annuitySp), 'Annuity with taxType Income is NOT Non-AGI');
+  assert(resolveSourceAccountType(annuitySp) === 'annuity', 'resolveSourceAccountType resolves explicit annuity');
+  assert(
+    resolveSourceAccountType({ name: 'Fixed Deferred Annuity', taxType: 'Income' }) === 'annuity',
+    'resolveSourceAccountType infers annuity from name when accountType is omitted'
+  );
 
   // 2b. What-If Engine Roth vs Pre-Tax Priority Fix
   for (const cfg of [DEFAULT_CONFIG, ALL_ACCOUNT_TYPES_COUPLE]) {
@@ -1018,16 +1030,22 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
 
   // 2l. Per-Account-Type Rates of Return
   {
-    const sixTypeSources = [
+    const sevenTypeSources = [
       { id: 'rt-401k', name: '401k Plan', balance: 100000, priority: 1, monthly: 'N' as const, taxType: 'Income' as const, annualPayment: 0, startAge: 55, owner: 'primary' as const, accountType: '401k' as const, notes: '' },
       { id: 'rt-ira', name: 'Traditional IRA', balance: 100000, priority: 2, monthly: 'N' as const, taxType: 'Income' as const, annualPayment: 0, startAge: 60, owner: 'primary' as const, accountType: 'ira' as const, notes: '' },
       { id: 'rt-roth', name: 'Roth IRA', balance: 100000, priority: 3, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 60, owner: 'primary' as const, accountType: 'roth' as const, notes: '' },
       { id: 'rt-brok', name: 'Brokerage', balance: 100000, priority: 4, monthly: 'N' as const, taxType: 'Capital Gain' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'brokerage' as const, notes: '' },
       { id: 'rt-cash', name: 'HYSA Cash', balance: 100000, priority: 5, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'cash' as const, notes: '' },
-      { id: 'rt-other', name: 'Other Asset', balance: 100000, priority: 6, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'other' as const, notes: '' },
-      // Guaranteed income covers all $0 living expenses so zero withdrawals occur in year 0
-      { id: 'rt-pen', name: 'Pension', balance: 0, priority: 7, monthly: 'Y' as const, taxType: 'Income' as const, annualPayment: 60000, startAge: 55, owner: 'primary' as const, accountType: 'other' as const, notes: '' },
+      { id: 'rt-annuity', name: 'Deferred Annuity', balance: 100000, priority: 6, monthly: 'N' as const, taxType: 'Income' as const, annualPayment: 0, startAge: 60, owner: 'primary' as const, accountType: 'annuity' as const, notes: '' },
+      { id: 'rt-other', name: 'Other Asset', balance: 100000, priority: 7, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'other' as const, notes: '' },
+      // Guaranteed income covers all living expenses so zero withdrawals occur in year 0
+      { id: 'rt-pen', name: 'Pension', balance: 0, priority: 8, monthly: 'Y' as const, taxType: 'Income' as const, annualPayment: 60000, startAge: 55, owner: 'primary' as const, accountType: 'other' as const, notes: '' },
     ];
+
+    assert(
+      !isTaxDeferredSource(sevenTypeSources[5]),
+      'Annuity category is NOT forced into IRS RMD tax-deferred bucket'
+    );
 
     const customTypeRates = {
       '401k': 0.07,
@@ -1035,6 +1053,7 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
       roth: 0.08,
       brokerage: 0.055,
       cash: 0.025,
+      annuity: 0.05,
       other: 0.04,
     };
 
@@ -1066,14 +1085,14 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
       majorExpenses: [],
       rothConversion: { ...DEFAULT_CONFIG.rothConversion!, enabled: false },
       acaOptimization: { ...DEFAULT_CONFIG.acaOptimization!, enabled: false },
-      sources: sixTypeSources,
+      sources: sevenTypeSources,
       projectionYears: 10,
     };
 
-    // 1. Toggle OFF: even with accountTypeReturnRates present, all 6 accounts grow at exact investRate (6%)
+    // 1. Toggle OFF: even with accountTypeReturnRates present, all 7 accounts grow at exact investRate (6%)
     const simOff = runSimulation(baseRateCfg, 'baseline');
     assertSimulationInvariants(baseRateCfg, 'baseline', simOff, 'acct-type-returns-off');
-    for (const src of sixTypeSources.filter(s => s.monthly === 'N')) {
+    for (const src of sevenTypeSources.filter(s => s.monthly === 'N')) {
       assertApprox(
         simOff.years[0].endBalanceBySource[src.id],
         106000,
@@ -1082,7 +1101,7 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
       );
     }
 
-    // 2. Toggle ON: each of the 6 account types grows at its exact configured rate in baseline
+    // 2. Toggle ON: each of the 7 account types grows at its exact configured rate in baseline
     const onRateCfg: PlannerConfig = {
       ...baseRateCfg,
       rates: {
@@ -1098,6 +1117,7 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
     assertApprox(simOn.years[0].endBalanceBySource['rt-roth'], 108000, 0.01, 'Toggle ON: Roth grows at 8.0%');
     assertApprox(simOn.years[0].endBalanceBySource['rt-brok'], 105500, 0.01, 'Toggle ON: Brokerage grows at 5.5%');
     assertApprox(simOn.years[0].endBalanceBySource['rt-cash'], 102500, 0.01, 'Toggle ON: Cash grows at 2.5%');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-annuity'], 105000, 0.01, 'Toggle ON: Annuity grows at 5.0%');
     assertApprox(simOn.years[0].endBalanceBySource['rt-other'], 104000, 0.01, 'Toggle ON: Other grows at 4.0%');
 
     // 3. Stress preset (crash2008): Cash stays insulated at +2.5% while equity accounts drop (-37% + spread)
@@ -1172,6 +1192,7 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
           roth: 0.085,
           brokerage: 0.055,
           cash: 0.03,
+          annuity: 0.0525,
           other: 0.99, // out of bounds -> clamped to 0.5
           invalidType: 0.12, // stripped
         } as any,
@@ -1181,6 +1202,7 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
       normRates.rates.useAccountTypeReturns === true &&
         normRates.rates.accountTypeReturnRates?.['401k'] === 0.0725 &&
         normRates.rates.accountTypeReturnRates?.cash === 0.03 &&
+        normRates.rates.accountTypeReturnRates?.annuity === 0.0525 &&
         normRates.rates.accountTypeReturnRates?.other === 0.5 &&
         (normRates.rates.accountTypeReturnRates as any)?.invalidType === undefined,
       'normalizeConfig preserves per-account-type returns, clamps outliers to [-50%, 50%], and strips unknown keys'
@@ -1361,24 +1383,49 @@ console.log('\n[3/6] Executing Exhaustive Settings Permutation Matrix...');
   passedChecks++;
   console.log(`  [PASS] ${acaPermCount} ACA preset × householdSize × creditAccountId permutations passed!`);
 
-  // Rate sensitivity grid (stateRate × medicalInflationRate × projectionYears)
+  // Rate sensitivity grid (stateRate × medicalInflationRate × projectionYears × useAccountTypeReturns)
   let ratePermCount = 0;
   for (const stateRate of [0, 0.05, 0.10]) {
     for (const medicalInflationRate of [0, 0.045, 0.085]) {
       for (const projectionYears of [5, 25, 60]) {
-        const cfg: PlannerConfig = {
-          ...ALL_ACCOUNT_TYPES_COUPLE,
-          rates: { ...ALL_ACCOUNT_TYPES_COUPLE.rates, stateRate, medicalInflationRate },
-          projectionYears,
-        };
-        const sim = runSimulation(cfg, 'baseline');
-        assertSimulationInvariants(cfg, 'baseline', sim, `rates(st=${stateRate}|medInf=${medicalInflationRate}|yrs=${projectionYears})`);
-        ratePermCount++;
+        for (const useAccountTypeReturns of [false, true]) {
+          const cfg: PlannerConfig = {
+            ...ALL_ACCOUNT_TYPES_COUPLE,
+            rates: {
+              ...ALL_ACCOUNT_TYPES_COUPLE.rates,
+              stateRate,
+              medicalInflationRate,
+              useAccountTypeReturns,
+              ...(useAccountTypeReturns
+                ? {
+                    accountTypeReturnRates: {
+                      '401k': 0.065,
+                      ira: 0.06,
+                      roth: 0.075,
+                      brokerage: 0.055,
+                      cash: 0.035,
+                      annuity: 0.05,
+                      other: 0.045,
+                    },
+                  }
+                : {}),
+            },
+            projectionYears,
+          };
+          const sim = runSimulation(cfg, 'baseline');
+          assertSimulationInvariants(
+            cfg,
+            'baseline',
+            sim,
+            `rates(st=${stateRate}|medInf=${medicalInflationRate}|yrs=${projectionYears}|acctRet=${useAccountTypeReturns})`
+          );
+          ratePermCount++;
+        }
       }
     }
   }
   passedChecks++;
-  console.log(`  [PASS] ${ratePermCount} stateRate × medicalInflationRate × horizon permutations passed!`);
+  console.log(`  [PASS] ${ratePermCount} stateRate × medicalInflationRate × horizon × per-account-return permutations passed!`);
 }
 
 // -----------------------------------------------------------------------------
@@ -1641,6 +1688,7 @@ console.log('\n[6/6] Verifying Excel Export across Multi-Account & Single Scenar
           roth: 0.075,
           brokerage: 0.055,
           cash: 0.035,
+          annuity: 0.05,
           other: 0.045,
         },
       },

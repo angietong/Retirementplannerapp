@@ -11,7 +11,7 @@ export interface StressPresetConfig {
   tag: string;
 }
 
-export type AccountType = '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'other';
+export type AccountType = '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'annuity' | 'other';
 export type AccountTypeReturnMap = Record<AccountType, number>;
 
 export interface IncomeSource {

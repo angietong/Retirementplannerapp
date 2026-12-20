@@ -120,7 +120,7 @@ export function isTaxDeferredSource(s: { monthly: string; taxType: string; accou
   if (s.taxType === 'N/a' || s.taxType === 'Capital Gain') return false;
   const type = s.accountType;
   if (type === '401k' || type === 'ira') return true;
-  if (type === 'cash' || type === 'brokerage' || type === 'roth' || type === 'other') return false;
+  if (type === 'cash' || type === 'brokerage' || type === 'roth' || type === 'annuity' || type === 'other') return false;
   if (s.taxType === 'Income') return true;
   const lower = s.name.toLowerCase();
   if (lower.includes('401k') || lower.includes('403b') || lower.includes('ira') || lower.includes('traditional')) {
@@ -160,6 +160,7 @@ export const ACCOUNT_TYPE_ORDER: AccountType[] = [
   'roth',
   'brokerage',
   'cash',
+  'annuity',
   'other',
 ];
 
@@ -184,6 +185,10 @@ export const ACCOUNT_TYPE_METADATA: Record<AccountType, { label: string; helper:
     label: 'Cash / Savings',
     helper: 'HYSA, CDs, money market (insulated from stock crashes)',
   },
+  annuity: {
+    label: 'Annuity',
+    helper: 'Fixed, indexed, or variable deferred annuity contracts',
+  },
   other: {
     label: 'Other Assets',
     helper: 'HSA, real estate equity, or other depleting accounts',
@@ -198,6 +203,9 @@ export function resolveSourceAccountType(
   if (isSourceRoth(s)) return 'roth';
   if (s.taxType === 'Capital Gain') return 'brokerage';
   const lower = (s.name || '').toLowerCase();
+  if (lower.includes('annuity')) {
+    return 'annuity';
+  }
   if (lower.includes('401k') || lower.includes('401(k)') || lower.includes('403b') || lower.includes('403(b)')) {
     return '401k';
   }
@@ -228,6 +236,7 @@ export function buildDefaultAccountTypeReturns(
     roth: pick('roth', safeBase),
     brokerage: pick('brokerage', safeBase),
     cash: pick('cash', defaultCash),
+    annuity: pick('annuity', safeBase),
     other: pick('other', safeBase),
   };
 }

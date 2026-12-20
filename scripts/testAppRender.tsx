@@ -120,17 +120,6 @@ const configs = [
           socialSecurity: 5600,
           medicare: 5200,
           rmd: 4500,
-          if (section === 'rates' && c.config.rates.useAccountTypeReturns) {
-            const normalizedHtml = sectionHtml.replace(/<!-- -->/g, '');
-            if (
-              !normalizedHtml.includes('Annual Return by Account Category') ||
-              !normalizedHtml.includes('401(k) / 403(b)') ||
-              !normalizedHtml.includes('Cash / Savings') ||
-              !normalizedHtml.includes('Cash 3.5% Default')
-            ) {
-              throw new Error(`Per-account-type return rates editor did not render expected controls for ${c.name}`);
-            }
-          }
         },
       },
     },
@@ -165,7 +154,7 @@ const configs = [
     config: ALL_ACCOUNT_TYPES_COUPLE,
   },
   {
-    name: 'Custom Return Rates by Account Type (All 6 Categories)',
+    name: 'Custom Return Rates by Account Type (All 7 Categories)',
     config: {
       ...ALL_ACCOUNT_TYPES_COUPLE,
       rates: {
@@ -177,6 +166,7 @@ const configs = [
           roth: 0.075,
           brokerage: 0.055,
           cash: 0.035,
+          annuity: 0.05,
           other: 0.045,
         },
       },
@@ -327,12 +317,26 @@ for (const c of configs) {
               }
             }
           }
+          if (section === 'sources') {
+            if (!sectionHtml.includes('<option value="annuity">Annuity</option>')) {
+              throw new Error(`SourcesTab did not render Annuity account category option for ${c.name}`);
+            }
+            if (sectionHtml.includes('placeholder="Optional note"')) {
+              throw new Error(`SourcesTab Guaranteed Income Streams should not render removed Notes input for ${c.name}`);
+            }
+          }
+          if (section === 'expenses') {
+            if (sectionHtml.includes('placeholder="Optional details"')) {
+              throw new Error(`MajorExpensesTab should not render removed Notes input for ${c.name}`);
+            }
+          }
           if (section === 'rates' && c.config.rates.useAccountTypeReturns) {
             const normalizedHtml = sectionHtml.replace(/<!-- -->/g, '');
             if (
               !normalizedHtml.includes('Annual Return by Account Category') ||
               !normalizedHtml.includes('401(k) / 403(b)') ||
               !normalizedHtml.includes('Cash / Savings') ||
+              !normalizedHtml.includes('Annuity') ||
               !normalizedHtml.includes('Cash 3.5% Default')
             ) {
               throw new Error(`Per-account-type return rates editor did not render expected controls for ${c.name}`);

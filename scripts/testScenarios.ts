@@ -9,8 +9,8 @@ export interface NamedTestScenario {
 }
 
 /**
- * Exhaustive 19-source account dataset covering EVERY combination of:
- * - accountType: '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'other'
+ * Exhaustive 20-source account dataset covering EVERY combination of:
+ * - accountType: '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'annuity' | 'other'
  * - taxType: 'Income' | 'Capital Gain' | 'N/a'
  * - owner: 'primary' | 'spouse' | 'joint'
  * - monthly: 'N' (depleting) | 'Y' (guaranteed lifetime stream)
@@ -101,18 +101,19 @@ export const ALL_ACCOUNT_TYPES_SOURCES: IncomeSource[] = [
     owner: 'primary',
     accountType: 'brokerage',
   },
+  // Annuity — Deferred Annuity (Spouse, Ordinary Income, non-RMD)
   {
-    id: 'all-brok-sp',
-    name: "Taylor's Individual Brokerage",
+    id: 'all-annuity-sp',
+    name: "Taylor's Deferred Annuity",
     balance: 75000,
     priority: 7,
     monthly: 'N',
-    taxType: 'Capital Gain',
+    taxType: 'Income',
     annualPayment: 0,
-    startAge: 50,
-    notes: 'Spouse taxable brokerage',
+    startAge: 60,
+    notes: 'Spouse fixed/indexed deferred annuity contract',
     owner: 'spouse',
-    accountType: 'brokerage',
+    accountType: 'annuity',
   },
 
   // Cash / Savings — N/a (Joint & Primary)

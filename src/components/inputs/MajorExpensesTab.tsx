@@ -30,6 +30,7 @@ const ACCOUNT_TYPE_LABELS: Record<string, string> = {
   roth: 'Roth',
   brokerage: 'Brokerage',
   cash: 'Cash',
+  annuity: 'Annuity',
   other: 'Other',
 };
 
@@ -221,11 +222,10 @@ export const MajorExpensesTab: React.FC<MajorExpensesTabProps> = ({
             <thead>
               <tr className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200 text-[11px]">
                 <th className="py-3 px-4 min-w-[180px]">Expense Name</th>
-                <th className="py-3 px-3 w-24 text-center">Age</th>
+                <th className="py-3 px-3 w-32 min-w-[110px] text-center">Age</th>
                 <th className="py-3 px-3 w-36 text-right">Amount</th>
                 <th className="py-3 px-3 w-40">Inflation</th>
-                <th className="py-3 px-3 min-w-[190px]">Funding Source</th>
-                <th className="py-3 px-3 min-w-[140px]">Notes</th>
+                <th className="py-3 px-3 min-w-[200px]">Funding Source</th>
                 <th className="py-3 px-3 w-12"></th>
               </tr>
             </thead>
@@ -309,15 +309,6 @@ export const MajorExpensesTab: React.FC<MajorExpensesTabProps> = ({
                           )}
                         </button>
                       </td>
-                      <td className="py-2.5 px-3">
-                        <input
-                          type="text"
-                          value={exp.notes || ''}
-                          placeholder="Optional details"
-                          onChange={e => onUpdateMajorExpense(exp.id, { notes: e.target.value })}
-                          className="w-full min-h-[38px] text-slate-600 border border-slate-200 hover:border-slate-300 focus:border-emerald-600 focus:outline-none rounded-lg px-2.5 py-1.5 text-[13px] bg-white"
-                        />
-                      </td>
                       <td className="py-2.5 px-3 text-center">
                         <button
                           type="button"
@@ -335,7 +326,7 @@ export const MajorExpensesTab: React.FC<MajorExpensesTabProps> = ({
 
                     {isExpanded && (
                       <tr className="bg-slate-50/90">
-                        <td colSpan={7} className="px-4 py-4 border-t border-slate-200/80">
+                        <td colSpan={6} className="px-4 py-4 border-t border-slate-200/80">
                           <div className="bg-white rounded-lg border border-slate-200 p-4 space-y-3.5">
                             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100">
                               <div>

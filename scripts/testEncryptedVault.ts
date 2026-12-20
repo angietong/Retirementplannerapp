@@ -336,6 +336,84 @@ async function main() {
     assert(hydrated.milestones.ssMinAge === 67, 'Decrypted vault should retain custom SS milestone age');
   });
 
+  await runTest('Encrypted vault preserves per-account-type return rates, annuity accounts, and major expense funding splits', async () => {
+    const key = await deriveVaultKey('Annuity-Rates-Vault-2030!');
+    const richConfig = {
+      ...DEFAULT_CONFIG,
+      rates: {
+        ...DEFAULT_CONFIG.rates,
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: {
+          '401k': 0.065,
+          ira: 0.06,
+          roth: 0.075,
+          brokerage: 0.055,
+          cash: 0.0325,
+          annuity: 0.0475,
+          other: 0.04,
+        },
+      },
+      majorExpenses: [
+        {
+          id: 'vault-maj-1',
+          name: 'Roof & Solar',
+          age: 66,
+          amount: 40000,
+          inflationAdjusted: true,
+          fundingSources: [
+            { sourceId: DEFAULT_CONFIG.sources[0].id, percentage: 40 },
+            { sourceId: DEFAULT_CONFIG.sources[1].id, percentage: 60 },
+          ],
+        },
+      ],
+      sources: [
+        ...DEFAULT_CONFIG.sources,
+        {
+          id: 'vault-annuity-1',
+          name: 'Deferred Fixed Annuity',
+          balance: 120000,
+          priority: 12,
+          monthly: 'N' as const,
+          taxType: 'Income' as const,
+          annualPayment: 0,
+          startAge: 62,
+          notes: '',
+          owner: 'primary' as const,
+          accountType: 'annuity' as const,
+        },
+      ],
+    };
+
+    const raw = serializeVaultEnvelope(
+      await encryptVaultPayload(
+        {
+          schemaVersion: 1,
+          planName: 'Annuity & Custom Returns Plan',
+          savedAt: '2026-12-20T12:00:00.000Z',
+          activeConfig: richConfig,
+          activeScenarioId: null,
+          savedScenarios: [],
+        },
+        key
+      )
+    );
+    const decrypted = await decryptVaultText(raw, 'Annuity-Rates-Vault-2030!');
+    const hydrated = normalizeConfig(decrypted.payload.activeConfig);
+
+    assert(hydrated.rates.useAccountTypeReturns === true, 'Vault must retain useAccountTypeReturns');
+    assert(hydrated.rates.accountTypeReturnRates?.annuity === 0.0475, 'Vault must retain annuity return rate');
+    assert(hydrated.rates.accountTypeReturnRates?.cash === 0.0325, 'Vault must retain cash return rate');
+    assert(
+      hydrated.sources.some(s => s.id === 'vault-annuity-1' && s.accountType === 'annuity' && s.balance === 120000),
+      'Vault must retain annuity account category and balance'
+    );
+    const splits = hydrated.majorExpenses?.[0]?.fundingSources || [];
+    assert(
+      splits.length === 2 && splits[0].percentage === 40 && splits[1].percentage === 60,
+      'Vault must retain major expense custom fundingSources splits'
+    );
+  });
+
   await runTest('Legacy browser localStorage migration reads once and wipes cleanly', () => {
     globalThis.localStorage.setItem('rp_config_v2', JSON.stringify({ ...DEFAULT_CONFIG, projectionYears: 33 }));
     globalThis.localStorage.setItem(

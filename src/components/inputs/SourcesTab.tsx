@@ -39,7 +39,7 @@ export const SourcesTab: React.FC<SourcesTabProps> = ({
 
   const handleCategoryChange = (source: IncomeSource, nextCategory: NonNullable<IncomeSource['accountType']>) => {
     let suggestedTax: TaxType = source.taxType;
-    if (nextCategory === '401k' || nextCategory === 'ira') suggestedTax = 'Income';
+    if (nextCategory === '401k' || nextCategory === 'ira' || nextCategory === 'annuity') suggestedTax = 'Income';
     else if (nextCategory === 'brokerage') suggestedTax = 'Capital Gain';
     else if (nextCategory === 'roth' || nextCategory === 'cash') suggestedTax = 'N/a';
 
@@ -150,6 +150,7 @@ export const SourcesTab: React.FC<SourcesTabProps> = ({
                         <option value="roth">Roth IRA / 401(k)</option>
                         <option value="brokerage">Taxable Brokerage</option>
                         <option value="cash">Cash / Savings</option>
+                        <option value="annuity">Annuity</option>
                         <option value="other">Other Asset</option>
                       </select>
                     </td>
@@ -256,15 +257,14 @@ export const SourcesTab: React.FC<SourcesTabProps> = ({
                 {hasSpouse && <th className="py-3 px-3 min-w-[120px]">Owner</th>}
                 <th className="py-3 px-3 text-right min-w-[150px]">Annual Payment</th>
                 <th className="py-3 px-3 min-w-[140px]">Tax Treatment</th>
-                <th className="py-3 px-3 text-center w-24">Start Age</th>
-                <th className="py-3 px-3 min-w-[180px]">Notes</th>
+                <th className="py-3 px-3 text-center w-32 min-w-[110px]">Start Age</th>
                 <th className="py-3 px-3 w-12"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {guaranteedSources.length === 0 ? (
                 <tr>
-                  <td colSpan={hasSpouse ? 7 : 6} className="py-8 text-center text-slate-500 text-sm">
+                  <td colSpan={hasSpouse ? 6 : 5} className="py-8 text-center text-slate-500 text-sm">
                     No guaranteed income streams added (e.g. Social Security or Pension).
                   </td>
                 </tr>
@@ -326,15 +326,6 @@ export const SourcesTab: React.FC<SourcesTabProps> = ({
                         onChange={val => onUpdateSource(s.id, { startAge: val })}
                         className="w-full min-h-[38px] text-center font-mono text-[13px] text-slate-900 border border-slate-200 hover:border-slate-300 focus:border-emerald-600 focus:outline-none rounded-lg px-2 py-1.5 bg-white"
                         ariaLabel={`${s.name} start age`}
-                      />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <input
-                        type="text"
-                        value={s.notes}
-                        placeholder="Optional note"
-                        onChange={e => onUpdateSource(s.id, { notes: e.target.value })}
-                        className="w-full min-h-[38px] text-slate-600 border border-slate-200 hover:border-slate-300 focus:border-emerald-600 focus:outline-none rounded-lg px-2.5 py-1.5 text-[13px] bg-white"
                       />
                     </td>
                     <td className="py-2.5 px-3 text-center">
