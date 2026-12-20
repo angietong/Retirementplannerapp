@@ -343,7 +343,7 @@ export const MajorExpensesTab: React.FC<MajorExpensesTabProps> = ({
                                   Funding Accounts for &ldquo;{exp.name || 'Major Expense'}&rdquo; ({formatCurrency(exp.amount)} at age {exp.age})
                                 </div>
                                 <p className="text-[11px] text-slate-500 mt-0.5">
-                                  Select specific depleting accounts and the % to withdraw from each. Unallocated % or insufficient balances automatically fall back to your default withdrawal order.
+                                  Select specific depleting accounts and the % to withdraw from each. If selected accounts run out of funds, any remaining shortfall draws from accessible tax-free accounts in priority order first before falling back to your default withdrawal order.
                                 </p>
                               </div>
 

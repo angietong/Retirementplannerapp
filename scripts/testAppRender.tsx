@@ -120,6 +120,17 @@ const configs = [
           socialSecurity: 5600,
           medicare: 5200,
           rmd: 4500,
+          if (section === 'rates' && c.config.rates.useAccountTypeReturns) {
+            const normalizedHtml = sectionHtml.replace(/<!-- -->/g, '');
+            if (
+              !normalizedHtml.includes('Annual Return by Account Category') ||
+              !normalizedHtml.includes('401(k) / 403(b)') ||
+              !normalizedHtml.includes('Cash / Savings') ||
+              !normalizedHtml.includes('Cash 3.5% Default')
+            ) {
+              throw new Error(`Per-account-type return rates editor did not render expected controls for ${c.name}`);
+            }
+          }
         },
       },
     },
@@ -152,6 +163,24 @@ const configs = [
   {
     name: 'All 20 Account Types x Tax Types x Owners',
     config: ALL_ACCOUNT_TYPES_COUPLE,
+  },
+  {
+    name: 'Custom Return Rates by Account Type (All 6 Categories)',
+    config: {
+      ...ALL_ACCOUNT_TYPES_COUPLE,
+      rates: {
+        ...ALL_ACCOUNT_TYPES_COUPLE.rates,
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: {
+          '401k': 0.065,
+          ira: 0.06,
+          roth: 0.075,
+          brokerage: 0.055,
+          cash: 0.035,
+          other: 0.045,
+        },
+      },
+    },
   },
   {
     name: 'Early FIRE Couple (Long ACA + Roth Bridge)',
@@ -296,6 +325,17 @@ for (const c of configs) {
               if (!normalizedHtml.includes('P4 · Social Security') || !normalizedHtml.includes('P5 · Medicare')) {
                 throw new Error(`Default phase order did not render P4 Social Security / P5 Medicare for ${c.name}`);
               }
+            }
+          }
+          if (section === 'rates' && c.config.rates.useAccountTypeReturns) {
+            const normalizedHtml = sectionHtml.replace(/<!-- -->/g, '');
+            if (
+              !normalizedHtml.includes('Annual Return by Account Category') ||
+              !normalizedHtml.includes('401(k) / 403(b)') ||
+              !normalizedHtml.includes('Cash / Savings') ||
+              !normalizedHtml.includes('Cash 3.5% Default')
+            ) {
+              throw new Error(`Per-account-type return rates editor did not render expected controls for ${c.name}`);
             }
           }
         }

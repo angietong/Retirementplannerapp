@@ -386,7 +386,7 @@ export const PlanTable: React.FC<PlanTableProps> = ({
                                           {m.fundingBreakdown.map(fb => (
                                             <div key={fb.sourceId} className="flex justify-between text-[11px] text-amber-900/85 tabular-nums">
                                               <span className="truncate">
-                                                {fb.sourceName} ({fb.pct}%)
+                                                {fb.sourceName} ({fb.isTaxFreeFallback ? `Tax-free fallback · ${fb.pct}%` : `${fb.pct}%`})
                                               </span>
                                               <span className="font-mono">{formatCurrency(fb.amount / deflator)}</span>
                                             </div>

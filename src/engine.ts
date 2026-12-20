@@ -13,6 +13,9 @@ import {
   MonthlyExpenses,
   PhaseKey,
   PhaseExpenseMap,
+  AccountType,
+  AccountTypeReturnMap,
+  RateAssumptions,
 } from './types';
 import { ACA_FPL_BASE } from './defaultData';
 import {
@@ -149,6 +152,108 @@ export function isSourceRoth(s: { taxType: string; accountType?: string; name: s
   if (type) return false;
   const lower = s.name.toLowerCase();
   return lower.includes('roth');
+}
+
+export const ACCOUNT_TYPE_ORDER: AccountType[] = [
+  '401k',
+  'ira',
+  'roth',
+  'brokerage',
+  'cash',
+  'other',
+];
+
+export const ACCOUNT_TYPE_METADATA: Record<AccountType, { label: string; helper: string }> = {
+  '401k': {
+    label: '401(k) / 403(b)',
+    helper: 'Employer pre-tax retirement accounts',
+  },
+  ira: {
+    label: 'Traditional IRA',
+    helper: 'Tax-deferred individual retirement accounts',
+  },
+  roth: {
+    label: 'Roth (IRA / 401k)',
+    helper: 'Tax-free retirement accounts',
+  },
+  brokerage: {
+    label: 'Taxable Brokerage',
+    helper: 'Equities, ETFs, and mutual funds',
+  },
+  cash: {
+    label: 'Cash / Savings',
+    helper: 'HYSA, CDs, money market (insulated from stock crashes)',
+  },
+  other: {
+    label: 'Other Assets',
+    helper: 'HSA, real estate equity, or other depleting accounts',
+  },
+};
+
+export function resolveSourceAccountType(
+  s: Pick<IncomeSource, 'accountType' | 'taxType' | 'name'>
+): AccountType {
+  if (s.accountType) return s.accountType;
+  if (isSourceCash(s)) return 'cash';
+  if (isSourceRoth(s)) return 'roth';
+  if (s.taxType === 'Capital Gain') return 'brokerage';
+  const lower = (s.name || '').toLowerCase();
+  if (lower.includes('401k') || lower.includes('401(k)') || lower.includes('403b') || lower.includes('403(b)')) {
+    return '401k';
+  }
+  if (lower.includes('ira')) {
+    return 'ira';
+  }
+  if (s.taxType === 'Income') {
+    return '401k';
+  }
+  return 'other';
+}
+
+export function buildDefaultAccountTypeReturns(
+  baseInvestRate: number,
+  existing?: Partial<AccountTypeReturnMap>
+): AccountTypeReturnMap {
+  const safeBase = Number.isFinite(baseInvestRate) ? Math.max(-0.5, Math.min(0.5, baseInvestRate)) : 0.06;
+  const defaultCash = Math.min(safeBase, 0.035);
+  const pick = (key: AccountType, fallback: number): number => {
+    const val = existing?.[key];
+    return typeof val === 'number' && Number.isFinite(val)
+      ? Math.max(-0.5, Math.min(0.5, val))
+      : fallback;
+  };
+  return {
+    '401k': pick('401k', safeBase),
+    ira: pick('ira', safeBase),
+    roth: pick('roth', safeBase),
+    brokerage: pick('brokerage', safeBase),
+    cash: pick('cash', defaultCash),
+    other: pick('other', safeBase),
+  };
+}
+
+export function getEffectiveReturnRateForSource(
+  source: Pick<IncomeSource, 'accountType' | 'taxType' | 'name'>,
+  rates: RateAssumptions,
+  effInvestRate: number,
+  resolvedMap?: AccountTypeReturnMap
+): number {
+  if (!rates.useAccountTypeReturns) {
+    return effInvestRate;
+  }
+  const acctType = resolveSourceAccountType(source);
+  const map = resolvedMap ?? buildDefaultAccountTypeReturns(rates.investRate, rates.accountTypeReturnRates);
+  const acctBaseRate = map[acctType];
+
+  // Cash / Savings remains insulated from equity stress crashes and Monte Carlo equity volatility
+  if (acctType === 'cash') {
+    return acctBaseRate;
+  }
+
+  // Invested account types preserve their relative spread vs. baseline investRate across
+  // baseline, stress presets (crash2008, stagflation, earlyBear, bull), and Monte Carlo draws
+  const spread = acctBaseRate - rates.investRate;
+  return Math.max(-0.95, effInvestRate + spread);
 }
 
 export function resolveAcaCreditAccount(
@@ -483,6 +588,9 @@ export function runSimulation(
 
   const years: YearSimulationResult[] = [];
   let prevEndBalances: Record<string, number> = {};
+  const resolvedAccountTypeReturns = rates.useAccountTypeReturns
+    ? buildDefaultAccountTypeReturns(rates.investRate, rates.accountTypeReturnRates)
+    : undefined;
 
   // Initialize begin balances for yr = 0
   processedSources.forEach(s => {
@@ -571,7 +679,13 @@ export function runSimulation(
     const yrMajorExpensesList: {
       name: string;
       amount: number;
-      fundingBreakdown?: { sourceId: string; sourceName: string; amount: number; pct: number }[];
+      fundingBreakdown?: {
+        sourceId: string;
+        sourceName: string;
+        amount: number;
+        pct: number;
+        isTaxFreeFallback?: boolean;
+      }[];
     }[] = [];
     const designatedMajorNetTargetBySource: Record<string, number> = {};
     const triggeredCustomMajorEntries: {
@@ -885,6 +999,9 @@ export function runSimulation(
 
     const customMajorNetRequested = Object.values(designatedMajorNetTargetBySource).reduce((a, b) => a + b, 0);
     let majorExpenseWithdrawalsBySource: Record<string, number> = {};
+    let majorDesignatedWithdrawalsBySource: Record<string, number> = {};
+    let majorTaxFreeFallbackBySource: Record<string, number> = {};
+    let lastMajorScale = 1;
 
     // ACA Healthcare Subsidy Optimization Pre-Medicare Check
     const isPrimaryPreMedicare = age < acaEndAge;
@@ -922,6 +1039,9 @@ export function runSimulation(
         acaNonAgiWdUsed = 0;
         isPhase0AcaIncomeOverride = false;
         majorExpenseWithdrawalsBySource = {};
+        majorDesignatedWithdrawalsBySource = {};
+        majorTaxFreeFallbackBySource = {};
+        lastMajorScale = 1;
 
         const grossPortfolioCashNeeded = Math.max(
           0,
@@ -930,9 +1050,15 @@ export function runSimulation(
         let remCashNeeded = Math.max(0, grossPortfolioCashNeeded - rmdTotal);
 
         // 0. User-designated Major Expense withdrawals (custom account & % splits)
+        // If selected sources run out of money (or are age-locked), cover the unmet portion
+        // from accessible tax-free accounts in priority order before the standard waterfall.
         let designatedMajorMagi = 0;
         if (customMajorNetRequested > 0.01 && remCashNeeded > 0.01) {
           const majorScale = Math.min(1, remCashNeeded / customMajorNetRequested);
+          lastMajorScale = majorScale;
+          const majorEffectiveTarget = customMajorNetRequested * majorScale;
+          let actualDesignatedFunded = 0;
+
           depletingAccessible.forEach(item => {
             const rawTarget = designatedMajorNetTargetBySource[item.source.id] || 0;
             if (rawTarget <= 0 || remCashNeeded <= 0.01) return;
@@ -943,6 +1069,9 @@ export function runSimulation(
               withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
               majorExpenseWithdrawalsBySource[item.source.id] =
                 (majorExpenseWithdrawalsBySource[item.source.id] || 0) + wd;
+              majorDesignatedWithdrawalsBySource[item.source.id] =
+                (majorDesignatedWithdrawalsBySource[item.source.id] || 0) + wd;
+              actualDesignatedFunded += wd;
               remCashNeeded = Math.max(0, remCashNeeded - wd);
               if (item.isTaxDeferred) {
                 if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
@@ -955,6 +1084,27 @@ export function runSimulation(
               }
             }
           });
+
+          // Tax-free priority fallback for any unmet portion of the designated major expense(s)
+          let majorShortfall = Math.min(remCashNeeded, Math.max(0, majorEffectiveTarget - actualDesignatedFunded));
+          if (majorShortfall > 0.01) {
+            depletingAccessible
+              .filter(item => isSourceNonAgi(item.source) && getAvailBal(item.source.id, item.beginBal) > 0)
+              .forEach(item => {
+                if (majorShortfall <= 0.01 || remCashNeeded <= 0.01) return;
+                const avail = getAvailBal(item.source.id, item.beginBal);
+                const wd = Math.min(avail, majorShortfall, remCashNeeded);
+                if (wd > 0) {
+                  withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                  majorExpenseWithdrawalsBySource[item.source.id] =
+                    (majorExpenseWithdrawalsBySource[item.source.id] || 0) + wd;
+                  majorTaxFreeFallbackBySource[item.source.id] =
+                    (majorTaxFreeFallbackBySource[item.source.id] || 0) + wd;
+                  majorShortfall = Math.max(0, majorShortfall - wd);
+                  remCashNeeded = Math.max(0, remCashNeeded - wd);
+                }
+              });
+          }
         }
 
         const { primaryTdItems, spouseTdItems, primaryTdBal, spouseTdBal, canBalanceTd } = getTdSnapshot();
@@ -1261,9 +1411,15 @@ export function runSimulation(
       rmdSurplusGross = rmdSurplusReinvested;
     } else if (remNetNeeded > 0.01) {
       // 0. User-designated Major Expense withdrawals (Flat Rate Mode: grossed up for account tax)
+      // If selected sources run out of money (or are age-locked), cover the unmet net portion
+      // from accessible tax-free accounts in priority order before the standard waterfall.
       let designatedMajorMagi = 0;
       if (customMajorNetRequested > 0.01) {
         const majorScale = Math.min(1, remNetNeeded / customMajorNetRequested);
+        lastMajorScale = majorScale;
+        const majorEffectiveTargetNet = customMajorNetRequested * majorScale;
+        let actualDesignatedNetFunded = 0;
+
         depletingAccessible.forEach(item => {
           const rawTargetNet = designatedMajorNetTargetBySource[item.source.id] || 0;
           if (rawTargetNet <= 0 || remNetNeeded <= 0.01) return;
@@ -1273,10 +1429,14 @@ export function runSimulation(
           const grossNeeded = targetNet / (1 - rate);
           const wd = Math.min(avail, grossNeeded);
           if (wd > 0) {
+            const netDelivered = wd * (1 - rate);
             withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
             majorExpenseWithdrawalsBySource[item.source.id] =
               (majorExpenseWithdrawalsBySource[item.source.id] || 0) + wd;
-            remNetNeeded = Math.max(0, remNetNeeded - wd * (1 - rate));
+            majorDesignatedWithdrawalsBySource[item.source.id] =
+              (majorDesignatedWithdrawalsBySource[item.source.id] || 0) + wd;
+            actualDesignatedNetFunded += netDelivered;
+            remNetNeeded = Math.max(0, remNetNeeded - netDelivered);
             if (item.isTaxDeferred) {
               if (item.owner === 'spouse') tdWithdrawalByOwner.spouse += wd;
               else tdWithdrawalByOwner.primary += wd;
@@ -1288,6 +1448,27 @@ export function runSimulation(
             }
           }
         });
+
+        // Tax-free priority fallback for any unmet net portion of the designated major expense(s)
+        let majorShortfallNet = Math.min(remNetNeeded, Math.max(0, majorEffectiveTargetNet - actualDesignatedNetFunded));
+        if (majorShortfallNet > 0.01) {
+          depletingAccessible
+            .filter(item => isSourceNonAgi(item.source) && getAvailBal(item.source.id, item.beginBal) > 0)
+            .forEach(item => {
+              if (majorShortfallNet <= 0.01 || remNetNeeded <= 0.01) return;
+              const avail = getAvailBal(item.source.id, item.beginBal);
+              const wd = Math.min(avail, majorShortfallNet, remNetNeeded);
+              if (wd > 0) {
+                withdrawalsBySource[item.source.id] = (withdrawalsBySource[item.source.id] || 0) + wd;
+                majorExpenseWithdrawalsBySource[item.source.id] =
+                  (majorExpenseWithdrawalsBySource[item.source.id] || 0) + wd;
+                majorTaxFreeFallbackBySource[item.source.id] =
+                  (majorTaxFreeFallbackBySource[item.source.id] || 0) + wd;
+                majorShortfallNet = Math.max(0, majorShortfallNet - wd);
+                remNetNeeded = Math.max(0, remNetNeeded - wd);
+              }
+            });
+        }
       }
 
       const { primaryTdItems, spouseTdItems, primaryTdBal, spouseTdBal, canBalanceTd } = getTdSnapshot();
@@ -1584,13 +1765,36 @@ export function runSimulation(
       }
     }
 
-    // Attach actual designated funding breakdown to each triggered custom major expense
+    // Attach actual designated + tax-free fallback funding breakdown to each triggered custom major expense
     if (triggeredCustomMajorEntries.length > 0) {
-      triggeredCustomMajorEntries.forEach(entry => {
-        const breakdown = entry.splits
+      const totalFallbackDrawn = Object.values(majorTaxFreeFallbackBySource).reduce((a, b) => a + b, 0);
+      const entryShortfalls = triggeredCustomMajorEntries.map(entry => {
+        let entryTarget = 0;
+        let entryFunded = 0;
+        entry.splits.forEach(sp => {
+          const totalTargetForSource = designatedMajorNetTargetBySource[sp.sourceId] || 0;
+          const totalActualForSource = majorDesignatedWithdrawalsBySource[sp.sourceId] || 0;
+          const share = totalTargetForSource > 0 ? sp.targetNet / totalTargetForSource : 0;
+          entryTarget += sp.targetNet * lastMajorScale;
+          const srcObj = sources.find(s => s.id === sp.sourceId);
+          const rate = !isProgressiveTax && srcObj ? getSourceMarginalTaxRate(srcObj) : 0;
+          entryFunded += totalActualForSource * share * (1 - rate);
+        });
+        return Math.max(0, entryTarget - entryFunded);
+      });
+      const totalEntryShortfall = entryShortfalls.reduce((a, b) => a + b, 0);
+
+      triggeredCustomMajorEntries.forEach((entry, entryIdx) => {
+        const breakdown: {
+          sourceId: string;
+          sourceName: string;
+          amount: number;
+          pct: number;
+          isTaxFreeFallback?: boolean;
+        }[] = entry.splits
           .map(sp => {
             const totalTargetForSource = designatedMajorNetTargetBySource[sp.sourceId] || 0;
-            const totalActualDrawnForSource = majorExpenseWithdrawalsBySource[sp.sourceId] || 0;
+            const totalActualDrawnForSource = majorDesignatedWithdrawalsBySource[sp.sourceId] || 0;
             const share = totalTargetForSource > 0 ? sp.targetNet / totalTargetForSource : 0;
             return {
               sourceId: sp.sourceId,
@@ -1600,6 +1804,24 @@ export function runSimulation(
             };
           })
           .filter(b => b.amount > 0.01 || b.pct > 0);
+
+        if (totalFallbackDrawn > 0.01 && entryShortfalls[entryIdx] > 0.01 && totalEntryShortfall > 0.01) {
+          const entryFbWeight = entryShortfalls[entryIdx] / totalEntryShortfall;
+          depletingAccessible.forEach(item => {
+            const fbAmt = (majorTaxFreeFallbackBySource[item.source.id] || 0) * entryFbWeight;
+            if (fbAmt > 0.01) {
+              const fbPct = entry.nominalAmount > 0 ? Math.round((fbAmt / entry.nominalAmount) * 1000) / 10 : 0;
+              breakdown.push({
+                sourceId: `${item.source.id}__tf_fallback`,
+                sourceName: item.source.name,
+                amount: fbAmt,
+                pct: fbPct,
+                isTaxFreeFallback: true,
+              });
+            }
+          });
+        }
+
         if (breakdown.length > 0) {
           yrMajorExpensesList[entry.listIdx].fundingBreakdown = breakdown;
         }
@@ -2120,7 +2342,13 @@ export function runSimulation(
           remaining += acaCreditedAmount;
         }
 
-        const endBal = remaining * (1 + effInvestRate);
+        const acctReturnRate = getEffectiveReturnRateForSource(
+          s,
+          rates,
+          effInvestRate,
+          resolvedAccountTypeReturns
+        );
+        const endBal = remaining * (1 + acctReturnRate);
         endBalanceBySource[s.id] = endBal;
         combEndBal += endBal;
       } else {

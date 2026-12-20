@@ -6,6 +6,9 @@ import {
   buildDefaultPhaseExpenses,
   resolveFederalTaxMethod,
   resolveFilingStatus,
+  ACCOUNT_TYPE_ORDER,
+  ACCOUNT_TYPE_METADATA,
+  buildDefaultAccountTypeReturns,
 } from './engine';
 
 export function exportToExcel(
@@ -78,6 +81,19 @@ export function exportToExcel(
     [],
     ['Rate Assumptions'],
     ['Annual Investment Rate of Return', config.rates.investRate],
+    ['Vary Return Rate by Account Type?', Boolean(config.rates.useAccountTypeReturns)],
+    ...(config.rates.useAccountTypeReturns
+      ? (() => {
+          const acctRates = buildDefaultAccountTypeReturns(
+            config.rates.investRate,
+            config.rates.accountTypeReturnRates
+          );
+          return ACCOUNT_TYPE_ORDER.map(type => [
+            `  ${ACCOUNT_TYPE_METADATA[type].label} Return Rate`,
+            acctRates[type],
+          ]);
+        })()
+      : []),
     ['Annual General Inflation Rate', config.rates.inflationRate],
     ['Annual Medical Inflation Rate', config.rates.medicalInflationRate ?? 0.045],
     ['Federal Tax Calculation Method', resolveFederalTaxMethod(config.rates) === 'flat' ? 'Flat Effective Rate' : 'IRS Progressive Brackets'],

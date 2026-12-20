@@ -860,12 +860,63 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
     assertApprox(opYr.withdrawalsBySource['op-cash'], 25000, 0.5, 'Over-100% split scales 60/60 to exact 50% ($25k) Cash');
     assertApprox(opYr.withdrawalsBySource['op-roth'], 25000, 0.5, 'Over-100% split scales 60/60 to exact 50% ($25k) Roth');
 
-    // Insufficient balance + partial allocation fallback (< 100%)
+    // Insufficient balance fallback -> deducts shortfall from accessible tax-free accounts in priority order FIRST,
+    // and only falls back to taxable/pre-tax accounts if all tax-free accounts also run out.
+    for (const method of ['progressive', 'flat'] as const) {
+      const tfFallbackCfg: PlannerConfig = {
+        ...overPctCfg,
+        rates: {
+          ...overPctCfg.rates,
+          federalTaxMethod: method,
+          fedBracket: 0.22,
+          stateRate: 0.05,
+          capgainPct: 0.5,
+          capgainRate: 0.15,
+        },
+        sources: [
+          { id: 'tf-401k', name: 'Priority 1 401k', balance: 400000, priority: 1, monthly: 'N', taxType: 'Income', annualPayment: 0, startAge: 55, owner: 'primary', accountType: '401k' },
+          { id: 'tf-brok', name: 'Selected Brokerage', balance: 10000, priority: 2, monthly: 'N', taxType: 'Capital Gain', annualPayment: 0, startAge: 50, owner: 'primary', accountType: 'brokerage' },
+          { id: 'tf-cash', name: 'Tax-Free Cash (P3)', balance: 15000, priority: 3, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 50, owner: 'primary', accountType: 'cash' },
+          { id: 'tf-roth', name: 'Tax-Free Roth (P4)', balance: 100000, priority: 4, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 60, owner: 'primary', accountType: 'roth' },
+          { id: 'tf-hsa', name: 'Tax-Free HSA (P5)', balance: 25000, priority: 5, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 50, owner: 'primary', accountType: 'other' },
+        ],
+        majorExpenses: [
+          {
+            id: 'tf-exp',
+            name: 'Brokerage-Shortfall Expense',
+            age: 61,
+            amount: 50000,
+            inflationAdjusted: false,
+            fundingSources: [{ sourceId: 'tf-brok', percentage: 100 }],
+          },
+        ],
+      };
+      const tfSim = runSimulation(tfFallbackCfg, 'baseline');
+      assertSimulationInvariants(tfFallbackCfg, 'baseline', tfSim, `custom-major-tf-fallback-${method}`);
+      const tfYr = tfSim.years.find(y => Math.floor(y.age) === 61)!;
+      const expectedBrokNet = method === 'flat' ? 10000 * (1 - 0.5 * 0.15) : 10000;
+      const expectedShortfall = 50000 - expectedBrokNet;
+      const expectedRothFallback = expectedShortfall - 15000;
+
+      assertApprox(tfYr.withdrawalsBySource['tf-brok'], 10000, 0.5, `TF fallback (${method}): drains full $10k from designated Brokerage`);
+      assertApprox(tfYr.withdrawalsBySource['tf-cash'], 15000, 0.5, `TF fallback (${method}): drains Priority 3 Cash ($15k) first`);
+      assertApprox(tfYr.withdrawalsBySource['tf-roth'], expectedRothFallback, 0.5, `TF fallback (${method}): draws remaining shortfall from Priority 4 Roth`);
+      assertApprox(tfYr.withdrawalsBySource['tf-hsa'], 0, 0.5, `TF fallback (${method}): leaves lower-priority Priority 5 HSA untouched`);
+      assert(
+        tfYr.withdrawalsBySource['tf-401k'] < 45000,
+        `TF fallback (${method}): Priority 1 401k only covers regular living expenses + tax, NOT the major expense shortfall (got ${tfYr.withdrawalsBySource['tf-401k'].toFixed(0)})`
+      );
+      const fbItems = (tfYr.majorExpensesList?.[0]?.fundingBreakdown || []).filter(b => b.isTaxFreeFallback);
+      assert(fbItems.length === 2, `TF fallback (${method}): fundingBreakdown records both Cash and Roth tax-free fallback draws`);
+    }
+
+    // Complete exhaustion of designated AND all tax-free accounts -> remaining shortfall still falls back to Priority 1 401k
     const shortfallCfg: PlannerConfig = {
       ...overPctCfg,
       sources: [
         { id: 'op-401k', name: '401k', balance: 400000, priority: 1, monthly: 'N', taxType: 'Income', annualPayment: 0, startAge: 55, owner: 'primary', accountType: '401k' },
         { id: 'op-cash', name: 'Small Cash', balance: 10000, priority: 2, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 50, owner: 'primary', accountType: 'cash' },
+        { id: 'op-roth', name: 'Small Roth', balance: 12000, priority: 3, monthly: 'N', taxType: 'N/a', annualPayment: 0, startAge: 60, owner: 'primary', accountType: 'roth' },
       ],
       majorExpenses: [
         {
@@ -881,8 +932,9 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
     const sfSim = runSimulation(shortfallCfg, 'baseline');
     assertSimulationInvariants(shortfallCfg, 'baseline', sfSim, 'custom-major-shortfall');
     const sfYr = sfSim.years.find(y => Math.floor(y.age) === 61)!;
-    assertApprox(sfYr.withdrawalsBySource['op-cash'], 10000, 0.5, 'Shortfall drains full $10k from designated Cash');
-    assert(sfYr.withdrawalsBySource['op-401k'] >= 70000, 'Shortfall ($40k) + living ($30k) falls back to Priority 1 401k');
+    assertApprox(sfYr.withdrawalsBySource['op-cash'], 10000, 0.5, 'Exhaustion drains full $10k from designated Cash');
+    assertApprox(sfYr.withdrawalsBySource['op-roth'], 12000, 0.5, 'Exhaustion drains full $12k from next priority tax-free Roth');
+    assert(sfYr.withdrawalsBySource['op-401k'] >= 58000, 'Remaining $28k shortfall + $30k living falls back to Priority 1 401k');
 
     // ACA MAGI interaction: 100% Cash preserves ACA subsidy vs 100% 401k increases MAGI
     const acaBaseMaj: PlannerConfig = {
@@ -961,6 +1013,177 @@ console.log('\n[2/6] Running Targeted Regression Tests for All Audited Fixes...'
         normSplits.find(a => a.sourceId === 'op-cash')?.percentage === 50 &&
         normSplits.find(a => a.sourceId === 'op-roth')?.percentage === 50,
       'normalizeConfig merges duplicates, preserves valid fundingSources, and strips invalid entries'
+    );
+  }
+
+  // 2l. Per-Account-Type Rates of Return
+  {
+    const sixTypeSources = [
+      { id: 'rt-401k', name: '401k Plan', balance: 100000, priority: 1, monthly: 'N' as const, taxType: 'Income' as const, annualPayment: 0, startAge: 55, owner: 'primary' as const, accountType: '401k' as const, notes: '' },
+      { id: 'rt-ira', name: 'Traditional IRA', balance: 100000, priority: 2, monthly: 'N' as const, taxType: 'Income' as const, annualPayment: 0, startAge: 60, owner: 'primary' as const, accountType: 'ira' as const, notes: '' },
+      { id: 'rt-roth', name: 'Roth IRA', balance: 100000, priority: 3, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 60, owner: 'primary' as const, accountType: 'roth' as const, notes: '' },
+      { id: 'rt-brok', name: 'Brokerage', balance: 100000, priority: 4, monthly: 'N' as const, taxType: 'Capital Gain' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'brokerage' as const, notes: '' },
+      { id: 'rt-cash', name: 'HYSA Cash', balance: 100000, priority: 5, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'cash' as const, notes: '' },
+      { id: 'rt-other', name: 'Other Asset', balance: 100000, priority: 6, monthly: 'N' as const, taxType: 'N/a' as const, annualPayment: 0, startAge: 50, owner: 'primary' as const, accountType: 'other' as const, notes: '' },
+      // Guaranteed income covers all $0 living expenses so zero withdrawals occur in year 0
+      { id: 'rt-pen', name: 'Pension', balance: 0, priority: 7, monthly: 'Y' as const, taxType: 'Income' as const, annualPayment: 60000, startAge: 55, owner: 'primary' as const, accountType: 'other' as const, notes: '' },
+    ];
+
+    const customTypeRates = {
+      '401k': 0.07,
+      ira: 0.065,
+      roth: 0.08,
+      brokerage: 0.055,
+      cash: 0.025,
+      other: 0.04,
+    };
+
+    const baseRateCfg: PlannerConfig = {
+      ...DEFAULT_CONFIG,
+      scenario: {
+        ...DEFAULT_CONFIG.scenario,
+        birthDate: '1970-01-01',
+        retDate: '2030-01-01', // age 60
+        retSalary: 0,
+        hasSpouse: false,
+      },
+      rates: {
+        ...DEFAULT_CONFIG.rates,
+        investRate: 0.06,
+        useAccountTypeReturns: false,
+        accountTypeReturnRates: customTypeRates,
+        inflationRate: 0,
+        medicalInflationRate: 0,
+        filingStatus: 'single',
+      },
+      expenses: {
+        ...DEFAULT_CONFIG.expenses,
+        expDaily: 2000, // $24k/yr easily covered by $60k pension -> $0 withdrawals
+        expMedPremium: 0,
+        expMedOop: 0,
+        hasMedicarePostExp: false,
+      },
+      majorExpenses: [],
+      rothConversion: { ...DEFAULT_CONFIG.rothConversion!, enabled: false },
+      acaOptimization: { ...DEFAULT_CONFIG.acaOptimization!, enabled: false },
+      sources: sixTypeSources,
+      projectionYears: 10,
+    };
+
+    // 1. Toggle OFF: even with accountTypeReturnRates present, all 6 accounts grow at exact investRate (6%)
+    const simOff = runSimulation(baseRateCfg, 'baseline');
+    assertSimulationInvariants(baseRateCfg, 'baseline', simOff, 'acct-type-returns-off');
+    for (const src of sixTypeSources.filter(s => s.monthly === 'N')) {
+      assertApprox(
+        simOff.years[0].endBalanceBySource[src.id],
+        106000,
+        0.01,
+        `Toggle OFF: ${src.id} grows at uniform baseline investRate (6%)`
+      );
+    }
+
+    // 2. Toggle ON: each of the 6 account types grows at its exact configured rate in baseline
+    const onRateCfg: PlannerConfig = {
+      ...baseRateCfg,
+      rates: {
+        ...baseRateCfg.rates,
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: customTypeRates,
+      },
+    };
+    const simOn = runSimulation(onRateCfg, 'baseline');
+    assertSimulationInvariants(onRateCfg, 'baseline', simOn, 'acct-type-returns-on');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-401k'], 107000, 0.01, 'Toggle ON: 401k grows at 7.0%');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-ira'], 106500, 0.01, 'Toggle ON: IRA grows at 6.5%');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-roth'], 108000, 0.01, 'Toggle ON: Roth grows at 8.0%');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-brok'], 105500, 0.01, 'Toggle ON: Brokerage grows at 5.5%');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-cash'], 102500, 0.01, 'Toggle ON: Cash grows at 2.5%');
+    assertApprox(simOn.years[0].endBalanceBySource['rt-other'], 104000, 0.01, 'Toggle ON: Other grows at 4.0%');
+
+    // 3. Stress preset (crash2008): Cash stays insulated at +2.5% while equity accounts drop (-37% + spread)
+    const simCrash = runSimulation(onRateCfg, 'crash2008');
+    assertSimulationInvariants(onRateCfg, 'crash2008', simCrash, 'acct-type-returns-crash2008');
+    assertApprox(
+      simCrash.years[0].endBalanceBySource['rt-cash'],
+      102500,
+      0.01,
+      'crash2008 yr 0: Cash stays insulated at +2.5% instead of crashing -37%'
+    );
+    // 401k spread is +1% (7% - 6%), so -37% + 1% = -36% -> $64,000
+    assertApprox(
+      simCrash.years[0].endBalanceBySource['rt-401k'],
+      64000,
+      0.01,
+      'crash2008 yr 0: 401k applies market crash (-37%) + relative spread (+1%) = -36%'
+    );
+    // Roth spread is +2% (8% - 6%), so -37% + 2% = -35% -> $65,000
+    assertApprox(
+      simCrash.years[0].endBalanceBySource['rt-roth'],
+      65000,
+      0.01,
+      'crash2008 yr 0: Roth applies market crash (-37%) + relative spread (+2%) = -35%'
+    );
+    // Other spread is -2% (4% - 6%), so -37% - 2% = -39% -> $61,000
+    assertApprox(
+      simCrash.years[0].endBalanceBySource['rt-other'],
+      61000,
+      0.01,
+      'crash2008 yr 0: Other applies market crash (-37%) + relative spread (-2%) = -39%'
+    );
+
+    // 4. Stress preset (earlyBear): Cash insulated at +2.5% across all 3 bear years
+    const simBear = runSimulation(onRateCfg, 'earlyBear');
+    assertSimulationInvariants(onRateCfg, 'earlyBear', simBear, 'acct-type-returns-earlyBear');
+    assertApprox(
+      simBear.years[2].endBalanceBySource['rt-cash'],
+      100000 * Math.pow(1.025, 3),
+      0.05,
+      'earlyBear yrs 0-2: Cash compounds steadily at 2.5%/yr through 3-year bear market'
+    );
+
+    // 5. Full feature compatibility on ALL_ACCOUNT_TYPES_COUPLE (Monte Carlo, What-If, Roth, ACA)
+    const fullAcctRateCfg: PlannerConfig = {
+      ...ALL_ACCOUNT_TYPES_COUPLE,
+      rates: {
+        ...ALL_ACCOUNT_TYPES_COUPLE.rates,
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: customTypeRates,
+      },
+    };
+    const fullSim = runSimulation(fullAcctRateCfg, 'baseline');
+    assertSimulationInvariants(fullAcctRateCfg, 'baseline', fullSim, 'all-acct-types-custom-returns');
+    const mcCustom = runMonteCarloSimulation(fullAcctRateCfg, 0.12, 30, 'baseline', 'real');
+    assert(
+      mcCustom.years.length === fullAcctRateCfg.projectionYears && mcCustom.successProbability >= 0 && mcCustom.successProbability <= 100,
+      'Monte Carlo succeeds with per-account-type returns enabled'
+    );
+    const wiCustom = runWhatIfComparisons(fullAcctRateCfg, 'baseline');
+    assert(wiCustom.length === 6 && wiCustom.every(w => Number.isFinite(w.finalBalance)), 'What-If comparisons succeed with per-account-type returns');
+
+    // 6. normalizeConfig round-trip, clamping, and unsafe key stripping
+    const normRates = normalizeConfig({
+      ...fullAcctRateCfg,
+      rates: {
+        ...fullAcctRateCfg.rates,
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: {
+          '401k': 0.0725,
+          ira: 0.0625,
+          roth: 0.085,
+          brokerage: 0.055,
+          cash: 0.03,
+          other: 0.99, // out of bounds -> clamped to 0.5
+          invalidType: 0.12, // stripped
+        } as any,
+      },
+    });
+    assert(
+      normRates.rates.useAccountTypeReturns === true &&
+        normRates.rates.accountTypeReturnRates?.['401k'] === 0.0725 &&
+        normRates.rates.accountTypeReturnRates?.cash === 0.03 &&
+        normRates.rates.accountTypeReturnRates?.other === 0.5 &&
+        (normRates.rates.accountTypeReturnRates as any)?.invalidType === undefined,
+      'normalizeConfig preserves per-account-type returns, clamps outliers to [-50%, 50%], and strips unknown keys'
     );
   }
 
@@ -1407,7 +1630,22 @@ console.log('\n[6/6] Verifying Excel Export across Multi-Account & Single Scenar
   fs.mkdirSync(tmpDir, { recursive: true });
   process.chdir(tmpDir);
   try {
-    for (const sc of [ALL_ACCOUNT_TYPES_COUPLE, SINGLE_HIGH_NET_WORTH_RMD, SWAPPED_MILESTONES_PHASED_EXPENSES]) {
+    const customReturnsExportCfg: PlannerConfig = {
+      ...ALL_ACCOUNT_TYPES_COUPLE,
+      rates: {
+        ...ALL_ACCOUNT_TYPES_COUPLE.rates,
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: {
+          '401k': 0.065,
+          ira: 0.06,
+          roth: 0.075,
+          brokerage: 0.055,
+          cash: 0.035,
+          other: 0.045,
+        },
+      },
+    };
+    for (const sc of [ALL_ACCOUNT_TYPES_COUPLE, customReturnsExportCfg, SINGLE_HIGH_NET_WORTH_RMD, SWAPPED_MILESTONES_PHASED_EXPENSES]) {
       const sim = runSimulation(sc, 'baseline');
       for (const dollarMode of ['nominal', 'real'] as const) {
         exportToExcel(sc, sim, dollarMode);

@@ -88,6 +88,16 @@ export const InputsSection: React.FC<InputsSectionProps> = ({
     });
   };
 
+  const updateRatesPatch = (patch: Partial<RateAssumptions>) => {
+    onChange({
+      ...config,
+      rates: {
+        ...config.rates,
+        ...patch,
+      },
+    });
+  };
+
   const updateExpenses = (key: keyof MonthlyExpenses, value: any) => {
     onChange({
       ...config,
@@ -306,7 +316,11 @@ export const InputsSection: React.FC<InputsSectionProps> = ({
       )}
 
       {section === 'rates' && (
-        <RatesTab config={config} onUpdateRates={updateRates} />
+        <RatesTab
+          config={config}
+          onUpdateRates={updateRates}
+          onUpdateRatesPatch={updateRatesPatch}
+        />
       )}
     </div>
   );

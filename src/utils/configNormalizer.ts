@@ -1,6 +1,6 @@
 import { DEFAULT_CONFIG } from '../defaultData';
-import { PlannerConfig, SavedScenario, PhaseKey } from '../types';
-import { buildDefaultPhaseExpenses } from '../engine';
+import { PlannerConfig, SavedScenario, PhaseKey, AccountType } from '../types';
+import { buildDefaultPhaseExpenses, buildDefaultAccountTypeReturns, ACCOUNT_TYPE_ORDER } from '../engine';
 
 function stripUnsafeKeys<T extends Record<string, unknown>>(obj: unknown): Partial<T> {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
@@ -42,18 +42,41 @@ export function normalizeConfig(parsed: unknown): PlannerConfig {
       rmdAge: Number(safeMilestones.rmdAge) || DEFAULT_CONFIG.milestones.rmdAge,
       medicareAge: Number(safeMilestones.medicareAge) || DEFAULT_CONFIG.milestones.medicareAge,
     },
-    rates: {
-      ...DEFAULT_CONFIG.rates,
-      ...safeRates,
-      federalTaxMethod:
-        safeRates.federalTaxMethod === 'flat' || safeRates.federalTaxMethod === 'progressive'
-          ? safeRates.federalTaxMethod
-          : DEFAULT_CONFIG.rates.federalTaxMethod,
-      filingStatus:
-        safeRates.filingStatus === 'single' || safeRates.filingStatus === 'mfj'
-          ? safeRates.filingStatus
-          : (safeScenario.hasSpouse === false ? 'single' : 'mfj'),
-    },
+    rates: (() => {
+      const baseInvestRate =
+        typeof safeRates.investRate === 'number' && Number.isFinite(safeRates.investRate)
+          ? Math.max(-0.5, Math.min(0.5, safeRates.investRate))
+          : DEFAULT_CONFIG.rates.investRate;
+      const useAccountTypeReturns = Boolean(safeRates.useAccountTypeReturns);
+      const rawAcctRateMap = stripUnsafeKeys<Record<string, unknown>>(safeRates.accountTypeReturnRates);
+      const validAcctTypes = new Set<string>(ACCOUNT_TYPE_ORDER);
+      const sanitizedAcctPartial: Partial<Record<AccountType, number>> = {};
+      for (const [k, v] of Object.entries(rawAcctRateMap)) {
+        if (!validAcctTypes.has(k)) continue;
+        const num = Number(v);
+        if (Number.isFinite(num)) {
+          sanitizedAcctPartial[k as AccountType] = Math.max(-0.5, Math.min(0.5, num));
+        }
+      }
+      const hasRawAcctEntries = Object.keys(sanitizedAcctPartial).length > 0;
+      return {
+        ...DEFAULT_CONFIG.rates,
+        ...safeRates,
+        investRate: baseInvestRate,
+        useAccountTypeReturns,
+        ...(useAccountTypeReturns || hasRawAcctEntries
+          ? { accountTypeReturnRates: buildDefaultAccountTypeReturns(baseInvestRate, sanitizedAcctPartial) }
+          : { accountTypeReturnRates: undefined }),
+        federalTaxMethod:
+          safeRates.federalTaxMethod === 'flat' || safeRates.federalTaxMethod === 'progressive'
+            ? safeRates.federalTaxMethod
+            : DEFAULT_CONFIG.rates.federalTaxMethod,
+        filingStatus:
+          safeRates.filingStatus === 'single' || safeRates.filingStatus === 'mfj'
+            ? safeRates.filingStatus
+            : (safeScenario.hasSpouse === false ? 'single' : 'mfj'),
+      };
+    })(),
     expenses: (() => {
       const baseExpDaily =
         typeof safeExpenses.expDaily === 'number' && Number.isFinite(safeExpenses.expDaily) && safeExpenses.expDaily >= 0

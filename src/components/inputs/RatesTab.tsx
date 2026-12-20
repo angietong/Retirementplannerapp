@@ -1,5 +1,5 @@
 import React from 'react';
-import { PlannerConfig, RateAssumptions } from '../../types';
+import { AccountType, PlannerConfig, RateAssumptions } from '../../types';
 import {
   IRS_ORDINARY_BRACKETS_2025,
   IRS_STANDARD_DEDUCTION_2025,
@@ -7,12 +7,19 @@ import {
   resolveFederalTaxMethod,
   resolveFilingStatus,
 } from '../../utils/federalTax';
+import {
+  ACCOUNT_TYPE_ORDER,
+  ACCOUNT_TYPE_METADATA,
+  buildDefaultAccountTypeReturns,
+  resolveSourceAccountType,
+} from '../../engine';
 import { formatCurrency } from '../../utils/formatters';
 import { NumericInput } from '../NumericInput';
 
 interface RatesTabProps {
   config: PlannerConfig;
   onUpdateRates: <K extends keyof RateAssumptions>(key: K, value: RateAssumptions[K]) => void;
+  onUpdateRatesPatch?: (patch: Partial<RateAssumptions>) => void;
 }
 
 interface RateSliderRowProps {
@@ -73,12 +80,95 @@ const RateSliderRow: React.FC<RateSliderRowProps> = ({
   );
 };
 
-export const RatesTab: React.FC<RatesTabProps> = ({ config, onUpdateRates }) => {
+export const RatesTab: React.FC<RatesTabProps> = ({
+  config,
+  onUpdateRates,
+  onUpdateRatesPatch,
+}) => {
   const taxMethod = resolveFederalTaxMethod(config.rates);
   const filingStatus = resolveFilingStatus(config.rates, Boolean(config.scenario?.hasSpouse));
   const ordinaryTiers = IRS_ORDINARY_BRACKETS_2025[filingStatus];
   const stdDed = IRS_STANDARD_DEDUCTION_2025[filingStatus];
   const ltcgTiers = IRS_LTCG_BRACKETS_2025[filingStatus];
+
+  const useAccountTypeReturns = Boolean(config.rates.useAccountTypeReturns);
+  const resolvedAccountTypeReturns = buildDefaultAccountTypeReturns(
+    config.rates.investRate,
+    config.rates.accountTypeReturnRates
+  );
+
+  // Summarize depleting accounts by category so the user sees which balances each rate affects
+  const accountStatsByType = ACCOUNT_TYPE_ORDER.reduce(
+    (acc, type) => {
+      acc[type] = { count: 0, balance: 0 };
+      return acc;
+    },
+    {} as Record<AccountType, { count: number; balance: number }>
+  );
+
+  config.sources
+    .filter(s => s.monthly === 'N')
+    .forEach(s => {
+      const acctType = resolveSourceAccountType(s);
+      accountStatsByType[acctType].count += 1;
+      accountStatsByType[acctType].balance += s.balance || 0;
+    });
+
+  const applyRatesPatch = (patch: Partial<RateAssumptions>) => {
+    if (onUpdateRatesPatch) {
+      onUpdateRatesPatch(patch);
+      return;
+    }
+    (Object.keys(patch) as (keyof RateAssumptions)[]).forEach(key => {
+      onUpdateRates(key, patch[key] as never);
+    });
+  };
+
+  const handleToggleAccountTypeReturns = (enabled: boolean) => {
+    if (enabled) {
+      applyRatesPatch({
+        useAccountTypeReturns: true,
+        accountTypeReturnRates: buildDefaultAccountTypeReturns(
+          config.rates.investRate,
+          config.rates.accountTypeReturnRates
+        ),
+      });
+    } else {
+      applyRatesPatch({ useAccountTypeReturns: false });
+    }
+  };
+
+  const handleUpdateAccountTypeReturn = (type: AccountType, value: number) => {
+    applyRatesPatch({
+      useAccountTypeReturns: true,
+      accountTypeReturnRates: {
+        ...resolvedAccountTypeReturns,
+        [type]: value,
+      },
+    });
+  };
+
+  const handleApplyBaselineToAll = () => {
+    const base = config.rates.investRate;
+    applyRatesPatch({
+      useAccountTypeReturns: true,
+      accountTypeReturnRates: {
+        '401k': base,
+        ira: base,
+        roth: base,
+        brokerage: base,
+        cash: base,
+        other: base,
+      },
+    });
+  };
+
+  const handleApplyConservativeCash = () => {
+    applyRatesPatch({
+      useAccountTypeReturns: true,
+      accountTypeReturnRates: buildDefaultAccountTypeReturns(config.rates.investRate),
+    });
+  };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -92,8 +182,12 @@ export const RatesTab: React.FC<RatesTabProps> = ({ config, onUpdateRates }) => 
         </div>
 
         <RateSliderRow
-          label="Annual Investment Return"
-          helper="Expected annual portfolio growth rate (nominal)"
+          label={useAccountTypeReturns ? 'Baseline Investment Return' : 'Annual Investment Return'}
+          helper={
+            useAccountTypeReturns
+              ? 'Reference portfolio return rate (individual account types override below)'
+              : 'Expected annual portfolio growth rate applied across all accounts (nominal)'
+          }
           value={config.rates.investRate}
           min={0}
           max={14}
@@ -101,6 +195,106 @@ export const RatesTab: React.FC<RatesTabProps> = ({ config, onUpdateRates }) => 
           fallbackValue={0.06}
           onChange={val => onUpdateRates('investRate', val)}
         />
+
+        {/* Per-Account-Type Return Rate Overrides */}
+        <div className="pb-4 border-b border-slate-100 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <label
+                htmlFor="toggle-account-type-returns"
+                className="block text-xs font-semibold text-slate-800 cursor-pointer"
+              >
+                Vary Return Rate by Account Type
+              </label>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Assign distinct expected annual returns to 401(k), IRA, Roth, Brokerage, Cash, and Other accounts.
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0 pt-0.5">
+              <input
+                id="toggle-account-type-returns"
+                type="checkbox"
+                checked={useAccountTypeReturns}
+                onChange={e => handleToggleAccountTypeReturns(e.target.checked)}
+                className="sr-only peer"
+                aria-label="Vary Return Rate by Account Type"
+              />
+              <div className="w-10 h-5.5 bg-slate-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-emerald-500/40 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[4px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-emerald-600" />
+            </label>
+          </div>
+
+          {useAccountTypeReturns && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/80">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                  Annual Return by Account Category
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleApplyConservativeCash}
+                    className="px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:border-slate-300 rounded-md transition-colors"
+                  >
+                    Cash 3.5% Default
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyBaselineToAll}
+                    className="px-2 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md transition-colors"
+                  >
+                    Apply Baseline ({(config.rates.investRate * 100).toFixed(2)}%) to All
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {ACCOUNT_TYPE_ORDER.map(type => {
+                  const meta = ACCOUNT_TYPE_METADATA[type];
+                  const stats = accountStatsByType[type];
+                  const rateVal = resolvedAccountTypeReturns[type];
+                  return (
+                    <div
+                      key={type}
+                      className="flex items-center justify-between gap-3 bg-white border border-slate-200/80 rounded-lg px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-semibold text-slate-800">{meta.label}</span>
+                          {stats.count > 0 ? (
+                            <span className="text-[11px] font-mono text-emerald-700 bg-emerald-50 border border-emerald-200/70 rounded px-1.5 py-0.5">
+                              {stats.count} {stats.count === 1 ? 'acct' : 'accts'} · {formatCurrency(stats.balance)}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">No active accounts</span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5">{meta.helper}</p>
+                      </div>
+                      <div className="w-24 shrink-0">
+                        <NumericInput
+                          suffix="%"
+                          step={0.25}
+                          min={0}
+                          max={15}
+                          displayScale={100}
+                          fallbackValue={type === 'cash' ? Math.min(config.rates.investRate, 0.035) : config.rates.investRate}
+                          value={rateVal}
+                          onChange={val => handleUpdateAccountTypeReturn(type, val)}
+                          className="w-full min-h-[34px] text-right font-mono text-xs text-slate-900 border border-slate-300 rounded-md pl-2 py-1 bg-white focus:border-emerald-600 focus:outline-none"
+                          ariaLabel={`${meta.label} annual return rate`}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
+                In market stress presets and Monte Carlo simulations, <strong>Cash / Savings</strong> keeps its stable yield while invested categories preserve their relative return spread around market shocks.
+              </p>
+            </div>
+          )}
+        </div>
 
         <RateSliderRow
           label="General Living Inflation (CPI)"

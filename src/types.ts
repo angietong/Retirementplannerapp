@@ -11,6 +11,9 @@ export interface StressPresetConfig {
   tag: string;
 }
 
+export type AccountType = '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'other';
+export type AccountTypeReturnMap = Record<AccountType, number>;
+
 export interface IncomeSource {
   id: string;
   name: string;
@@ -22,7 +25,7 @@ export interface IncomeSource {
   startAge: number;
   notes: string;
   owner?: SourceOwner;
-  accountType?: '401k' | 'ira' | 'roth' | 'brokerage' | 'cash' | 'other';
+  accountType?: AccountType;
 }
 
 export interface ScenarioParams {
@@ -61,6 +64,8 @@ export type FilingStatus = 'single' | 'mfj';
 
 export interface RateAssumptions {
   investRate: number;
+  useAccountTypeReturns?: boolean;
+  accountTypeReturnRates?: AccountTypeReturnMap;
   inflationRate: number;
   medicalInflationRate?: number;
   federalTaxMethod?: FederalTaxMethod;
@@ -184,6 +189,7 @@ export interface YearSimulationResult {
       sourceName: string;
       amount: number;
       pct: number;
+      isTaxFreeFallback?: boolean;
     }[];
   }[];
   majorExpenseWithdrawalsBySource?: Record<string, number>;
